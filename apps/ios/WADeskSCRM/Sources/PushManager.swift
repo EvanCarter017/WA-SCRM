@@ -11,6 +11,25 @@ extension Notification.Name {
     static let waDeskDidReceiveAppUpdatePush = Notification.Name("WADeskDidReceiveAppUpdatePush")
 }
 
+/// Main-actor inbox that buffers cold-launch APNs deep links arriving before `AppState.init` registers observers.
+@MainActor
+public final class PushDeepLinkInbox {
+    public static let shared = PushDeepLinkInbox()
+    private var pending: PushDeepLink?
+
+    public init() {}
+
+    public func enqueue(_ link: PushDeepLink) {
+        pending = link
+    }
+
+    public func consume() -> PushDeepLink? {
+        let out = pending
+        pending = nil
+        return out
+    }
+}
+
 @MainActor
 final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
     func application(
@@ -32,27 +51,27 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         #endif
     }
 
+    // IMPORTANT (Swift 6 + iOS 17–26): Always use the synchronous completion-handler delegate APIs instead of
+    // `nonisolated ... async` overrides. In Swift 6, ObjC-bridged async delegate trampolines can invoke UIKit's
+    // internal completion handler on the background cooperative pool, crashing with `Call must be made on main thread`.
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,
-        willPresent notification: UNNotification
-    ) async -> UNNotificationPresentationOptions {
-        let userInfo = notification.request.content.userInfo
-        if let link = PushPayloadParser.parseDeepLink(from: userInfo) {
-            switch link {
-            case .emailThread, .systemNotifications:
-                await MainActor.run {
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        let link = PushPayloadParser.parseDeepLink(from: notification.request.content.userInfo)
+        let deliverOnMain = {
+            if let link {
+                switch link {
+                case .emailThread, .systemNotifications:
                     NotificationCenter.default.post(name: .waDeskDidReceiveForegroundCrmPush, object: nil)
-                }
-            case let .appUpdate(installUrl):
-                await MainActor.run {
+                case let .appUpdate(installUrl):
                     NotificationCenter.default.post(
                         name: .waDeskDidReceiveAppUpdatePush,
                         object: nil,
                         userInfo: ["installUrl": installUrl, "openInstaller": false]
                     )
-                }
-            case let .chat(chatId):
-                await MainActor.run {
+                case let .chat(chatId):
                     NotificationCenter.default.post(
                         name: .waDeskDidReceiveForegroundChatPush,
                         object: nil,
@@ -60,31 +79,47 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                     )
                 }
             }
+            completionHandler([.banner, .sound, .badge])
         }
-        return [.banner, .sound, .badge]
+        if Thread.isMainThread {
+            deliverOnMain()
+        } else {
+            DispatchQueue.main.async(execute: deliverOnMain)
+        }
     }
 
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,
-        didReceive response: UNNotificationResponse
-    ) async {
-        let userInfo = response.notification.request.content.userInfo
-        guard let link = PushPayloadParser.parseDeepLink(from: userInfo) else { return }
-        await MainActor.run {
-            switch link {
-            case let .chat(chatId):
-                NotificationCenter.default.post(name: .waDeskDidOpenChatFromPush, object: nil, userInfo: ["chatId": chatId])
-            case let .emailThread(threadId):
-                NotificationCenter.default.post(name: .waDeskDidOpenEmailFromPush, object: nil, userInfo: ["threadId": threadId])
-            case let .systemNotifications(notificationId):
-                NotificationCenter.default.post(name: .waDeskDidOpenNotificationsFromPush, object: nil, userInfo: ["notificationId": notificationId])
-            case let .appUpdate(installUrl):
-                NotificationCenter.default.post(
-                    name: .waDeskDidReceiveAppUpdatePush,
-                    object: nil,
-                    userInfo: ["installUrl": installUrl, "openInstaller": true]
-                )
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        let link = PushPayloadParser.parseDeepLink(from: response.notification.request.content.userInfo)
+        let deliverOnMain = {
+            if let link {
+                MainActor.assumeIsolated {
+                    PushDeepLinkInbox.shared.enqueue(link)
+                }
+                switch link {
+                case let .chat(chatId):
+                    NotificationCenter.default.post(name: .waDeskDidOpenChatFromPush, object: nil, userInfo: ["chatId": chatId])
+                case let .emailThread(threadId):
+                    NotificationCenter.default.post(name: .waDeskDidOpenEmailFromPush, object: nil, userInfo: ["threadId": threadId])
+                case let .systemNotifications(notificationId):
+                    NotificationCenter.default.post(name: .waDeskDidOpenNotificationsFromPush, object: nil, userInfo: ["notificationId": notificationId])
+                case let .appUpdate(installUrl):
+                    NotificationCenter.default.post(
+                        name: .waDeskDidReceiveAppUpdatePush,
+                        object: nil,
+                        userInfo: ["installUrl": installUrl, "openInstaller": true]
+                    )
+                }
             }
+            completionHandler()
+        }
+        if Thread.isMainThread {
+            deliverOnMain()
+        } else {
+            DispatchQueue.main.async(execute: deliverOnMain)
         }
     }
 }

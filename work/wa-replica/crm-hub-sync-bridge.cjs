@@ -1017,6 +1017,138 @@ function applyCrmGradeOverlay(list, overlay, siteId = '', opts = {}) {
   return list;
 }
 
+const PUSH_PLACEHOLDER_NAMES = new Set([
+  'whatsapp 客户',
+  'whatsapp客户',
+  '独立站客户',
+  '新客户',
+  '匿名访客',
+  '匿名客户',
+  'unknown',
+  'customer',
+  'guest',
+]);
+
+function isPushPlaceholderName(raw, id = '') {
+  const n = String(raw || '').trim();
+  if (!n || (id && n === id) || n.startsWith('待绑定付款单')) return true;
+  return PUSH_PLACEHOLDER_NAMES.has(n.toLowerCase());
+}
+
+function looksLikeBarePhone(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return false;
+  const stripped = s.replace(/[\s\-()+.]/g, '');
+  return /^\d{7,18}$/.test(stripped);
+}
+
+/**
+ * Lightweight read-only lookup for incoming WhatsApp APNs push notifications:
+ * resolves the agent's real customer card name (private alias -> CRM real name -> first+last)
+ * and canonical CRM customerId so lock-screen pushes show the customer card name instead of bare phone digits.
+ */
+function resolveWaChatPushProfile({ dir, siteId = '', chatId = '', phone = '' } = {}) {
+  const dbPath = getCrmDbPath(dir);
+  if (!dbPath) return { customerId: '', displayName: '' };
+  let db;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const cleanSite = normalizeMediaBuyer(siteId || '').toLowerCase();
+    const agentCanon = cleanSite === 'mangguo' ? 'mango' : cleanSite;
+    const cleanChat = String(chatId || '').trim();
+    const normPhone = normalizePhone(phone || extractPhoneFromChatId(cleanChat) || '');
+
+    let matchedCustomerId = '';
+    if (cleanChat && agentCanon) {
+      const tp = db.prepare(`
+        SELECT customer_id FROM crm_wa_touchpoints
+        WHERE lower(site_id) = ? AND wa_chat_id = ?
+        LIMIT 1
+      `).get(agentCanon, cleanChat);
+      if (tp?.customer_id) matchedCustomerId = String(tp.customer_id);
+    }
+    if (!matchedCustomerId && cleanChat) {
+      const tpAny = db.prepare(`
+        SELECT customer_id FROM crm_wa_touchpoints
+        WHERE wa_chat_id = ?
+        ORDER BY last_message_at DESC LIMIT 1
+      `).get(cleanChat);
+      if (tpAny?.customer_id) matchedCustomerId = String(tpAny.customer_id);
+    }
+    if (!matchedCustomerId && normPhone) {
+      const idHit = db.prepare(`
+        SELECT customer_id FROM crm_customer_identities
+        WHERE kind = 'phone' AND normalized_value = ?
+        LIMIT 1
+      `).get(normPhone);
+      if (idHit?.customer_id) matchedCustomerId = String(idHit.customer_id);
+    }
+    if (!matchedCustomerId && normPhone) {
+      const cHit = db.prepare(`
+        SELECT id FROM crm_customers WHERE primary_phone = ? LIMIT 1
+      `).get(normPhone);
+      if (cHit?.id) matchedCustomerId = String(cHit.id);
+    }
+    if (!matchedCustomerId) return { customerId: '', displayName: '' };
+
+    // Resolve soft-link cluster root & all member IDs
+    const seen = new Set([matchedCustomerId]);
+    let rootId = matchedCustomerId;
+    for (let i = 0; i < 6; i++) {
+      const up = db.prepare(`SELECT primary_customer_id FROM crm_identity_links WHERE linked_customer_id = ? AND unlinked_at IS NULL LIMIT 1`).get(rootId);
+      if (!up?.primary_customer_id || seen.has(up.primary_customer_id)) break;
+      rootId = String(up.primary_customer_id);
+      seen.add(rootId);
+    }
+    const queue = [rootId];
+    const memberIds = new Set([rootId]);
+    while (queue.length > 0 && memberIds.size < 20) {
+      const cur = queue.shift();
+      const children = db.prepare(`SELECT linked_customer_id FROM crm_identity_links WHERE primary_customer_id = ? AND unlinked_at IS NULL`).all(cur);
+      for (const ch of children) {
+        const cid = String(ch.linked_customer_id || '');
+        if (cid && !memberIds.has(cid)) {
+          memberIds.add(cid);
+          queue.push(cid);
+        }
+      }
+    }
+    const mArr = Array.from(memberIds);
+    const ph = mArr.map(() => '?').join(', ');
+
+    if (agentCanon) {
+      const aliasRow = db.prepare(`
+        SELECT alias_name FROM crm_customer_agent_profiles
+        WHERE customer_id IN (${ph}) AND lower(agent_site) = ? AND trim(alias_name) != ''
+        ORDER BY updated_at DESC LIMIT 1
+      `).get(...mArr, agentCanon);
+      const alias = String(aliasRow?.alias_name || '').trim();
+      if (alias && !isPushPlaceholderName(alias, rootId) && !looksLikeBarePhone(alias)) {
+        return { customerId: rootId, displayName: alias };
+      }
+    }
+
+    const rows = db.prepare(`SELECT id, name, first_name, last_name FROM crm_customers WHERE id IN (${ph})`).all(...mArr);
+    const rootRow = rows.find((r) => r.id === rootId) || rows[0];
+    const ordered = rootRow ? [rootRow, ...rows.filter((r) => r.id !== rootRow.id)] : rows;
+    for (const r of ordered) {
+      const n = String(r?.name || '').trim();
+      if (n && !isPushPlaceholderName(n, r.id) && !looksLikeBarePhone(n)) {
+        return { customerId: rootId, displayName: n };
+      }
+      const full = [String(r?.first_name || '').trim(), String(r?.last_name || '').trim()].filter(Boolean).join(' ').trim();
+      if (full && !isPushPlaceholderName(full, r.id) && !looksLikeBarePhone(full)) {
+        return { customerId: rootId, displayName: full };
+      }
+    }
+    return { customerId: rootId, displayName: '' };
+  } catch {
+    return { customerId: '', displayName: '' };
+  } finally {
+    try { db?.close?.(); } catch {}
+  }
+}
+
 module.exports = {
   syncWaActivity,
   syncSiteCustomers,
@@ -1024,4 +1156,5 @@ module.exports = {
   applyCrmGradeOverlay,
   extractWaStrongSignals,
   tryAutoStitchWaStrongSignals,
+  resolveWaChatPushProfile,
 };

@@ -152,17 +152,20 @@ final class AppState {
         NotificationCenter.default.addObserver(forName: .waDeskDidOpenChatFromPush, object: nil, queue: .main) { [weak self] note in
             guard let chatId = note.userInfo?["chatId"] as? String else { return }
             Task { @MainActor [weak self] in
+                _ = PushDeepLinkInbox.shared.consume()
                 self?.openChatFromPush(chatId)
             }
         }
         NotificationCenter.default.addObserver(forName: .waDeskDidOpenEmailFromPush, object: nil, queue: .main) { [weak self] note in
             guard let threadId = note.userInfo?["threadId"] as? String else { return }
             Task { @MainActor [weak self] in
+                _ = PushDeepLinkInbox.shared.consume()
                 self?.openEmailThreadFromNotification(threadId)
             }
         }
         NotificationCenter.default.addObserver(forName: .waDeskDidOpenNotificationsFromPush, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in
+                _ = PushDeepLinkInbox.shared.consume()
                 self?.openSystemNotificationsFromPush()
             }
         }
@@ -183,7 +186,28 @@ final class AppState {
             let installUrl = note.userInfo?["installUrl"] as? String ?? ""
             let openInstaller = note.userInfo?["openInstaller"] as? Bool ?? false
             Task { @MainActor [weak self] in
+                if openInstaller { _ = PushDeepLinkInbox.shared.consume() }
                 await self?.handleAppUpdatePush(installUrl: installUrl, openInstaller: openInstaller)
+            }
+        }
+
+        // Drain any cold-launch push tap buffered by AppDelegate before AppState registered observers.
+        if let coldLink = PushDeepLinkInbox.shared.consume() {
+            applyBufferedDeepLink(coldLink)
+        }
+    }
+
+    func applyBufferedDeepLink(_ link: PushDeepLink) {
+        switch link {
+        case let .chat(chatId):
+            openChatFromPush(chatId)
+        case let .emailThread(threadId):
+            openEmailThreadFromNotification(threadId)
+        case .systemNotifications:
+            openSystemNotificationsFromPush()
+        case let .appUpdate(installUrl):
+            Task { @MainActor [weak self] in
+                await self?.handleAppUpdatePush(installUrl: installUrl, openInstaller: true)
             }
         }
     }

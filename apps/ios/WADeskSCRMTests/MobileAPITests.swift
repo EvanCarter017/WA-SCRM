@@ -1786,4 +1786,46 @@ final class MobileAPITests: XCTestCase {
         )
         XCTAssertEqual(state.findCRMCustomerId(forChat: coldChat), "cust_2f850669bcc9479a9ab3ae9f2b0dbc24")
     }
+
+    @MainActor
+    func testPushDeepLinkInboxAndEstimatedAbandonedDecoding() throws {
+        // 1. Cold-launch PushDeepLinkInbox buffers and delivers once without crashing
+        let inbox = PushDeepLinkInbox()
+        XCTAssertNil(inbox.consume())
+        inbox.enqueue(.chat("43658392936660@lid"))
+        XCTAssertEqual(inbox.consume(), .chat("43658392936660@lid"))
+        XCTAssertNil(inbox.consume())
+
+        let state = AppState(
+            api: MobileAPIClient(),
+            keychain: KeychainStore(service: "com.lunhuiyan.wadesk.test.inbox.\(UUID().uuidString)"),
+            snapshotCache: nil
+        )
+        state.applyBufferedDeepLink(.systemNotifications(notificationId: "ntf_1"))
+        XCTAssertEqual(state.selectedTab, 4)
+        XCTAssertTrue(state.pendingOpenNotificationsCenter)
+
+        // 2. Estimated abandoned checkout ($0 lead enriched from catalog) decodes cleanly
+        let estJSON = """
+        {
+          "omsOrderId": "v2:chk_v2_lead_0b3182b909e1",
+          "recordKind": "abandoned",
+          "storeId": "v2",
+          "storeDomain": "v2.vialcovepeptides.com",
+          "checkoutUrl": "https://www.dalhoben.com/checkout?restore=abc",
+          "orderNumber": "#CHK-V2-82B909E1",
+          "orderStatus": "abandoned",
+          "amount": "147.00",
+          "amountEstimated": true,
+          "items": [
+            {"sku":"LC216","title":"Lipo-C with Vitamin B12","qty":1,"unitPrice":"69.00","lineTotal":"69.00","priceEstimated":true}
+          ]
+        }
+        """
+        let ord = try JSONDecoder().decode(CRMOrderRecord.self, from: Data(estJSON.utf8))
+        XCTAssertTrue(ord.amountEstimated)
+        XCTAssertEqual(ord.amount, "147.00")
+        XCTAssertEqual(ord.checkoutUrl, "https://www.dalhoben.com/checkout?restore=abc")
+        XCTAssertEqual(ord.items.first?.priceEstimated, true)
+    }
 }

@@ -48,7 +48,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 const { parseEnv, transcribeAudio } = require('./ai-relay.cjs');
-const { syncWaActivity } = require('./crm-hub-sync-bridge.cjs');
+const { syncWaActivity, resolveWaChatPushProfile } = require('./crm-hub-sync-bridge.cjs');
 const openwaProxy = require('./openwa-proxy.cjs');
 const openwaSlots = require('./openwa-slots.cjs');
 const piiGuard = require('./pii-guard.cjs');
@@ -1404,9 +1404,55 @@ function create({ dir, siteId, site, apnsPush = null, now = () => Date.now(), sy
             const vm = piiGuard.getEffectiveViewerMode(dir, { role: 'agent', site: siteId });
             const rawPreview = String(data.body || data.text || data.caption || (data.media ? '[媒体消息]' : '发来一条新消息'));
             const safeBody = vm.bodyMasking ? piiGuard.maskBodyText(rawPreview) : rawPreview;
+            let crmPushProfile = { customerId: '', displayName: '' };
+            let siteCardName = '';
+            if (!isGroup) {
+              try {
+                crmPushProfile = resolveWaChatPushProfile({
+                  dir,
+                  siteId,
+                  chatId: msgChat,
+                  phone: String(data.senderPhone || ''),
+                });
+              } catch {}
+              try {
+                const docSnap = typeof site?.readDocInternal === 'function'
+                  ? await site.readDocInternal(['customers'])
+                  : null;
+                const custList = Array.isArray(docSnap?.data?.customers) ? docSnap.data.customers : [];
+                const targetDigits = String(data.senderPhone || msgChat.replace(/@.*$/, '')).replace(/\D+/g, '');
+                const matchedCard = custList.find((c) => {
+                  if (!c || typeof c !== 'object') return false;
+                  const wc = String(c.waChat || c.chatId || '').trim();
+                  if (wc && wc === msgChat) return true;
+                  if (targetDigits.length >= 7) {
+                    const cDigits = String(c.phone || '').replace(/\D+/g, '');
+                    if (cDigits && (cDigits === targetDigits || cDigits.endsWith(targetDigits.slice(-10)) || targetDigits.endsWith(cDigits.slice(-10)))) return true;
+                  }
+                  return false;
+                });
+                const candidate = String(matchedCard?.name || '').trim();
+                if (candidate && !/^(?:whatsapp\s*客户|独立站客户|新客户|匿名访客|unknown|customer)$/i.test(candidate)) {
+                  siteCardName = candidate;
+                }
+              } catch {}
+            }
+            const waPushName = String(data.pushName || data.notifyName || data.senderName || '').trim();
+            const isBarePhone = (s) => {
+              const d = String(s || '').trim().replace(/[\s\-()+.]/g, '');
+              return /^\d{7,18}$/.test(d);
+            };
+            const bestDirectName =
+              (crmPushProfile.displayName && !isBarePhone(crmPushProfile.displayName) ? crmPushProfile.displayName : '') ||
+              (siteCardName && !isBarePhone(siteCardName) ? siteCardName : '') ||
+              (waPushName && !isBarePhone(waPushName) ? waPushName : '') ||
+              crmPushProfile.displayName ||
+              siteCardName ||
+              waPushName ||
+              (vm.isMasked ? '新客户消息' : (data.senderPhone || '新客户消息'));
             let title = isGroup
               ? String(data.groupName || data.chatName || '群聊消息')
-              : String(data.pushName || data.notifyName || data.senderName || (vm.isMasked ? '新客户消息' : (data.senderPhone || '新客户消息')));
+              : String(bestDirectName);
             if (vm.isMasked && !isGroup && /\d{6,}/.test(title)) title = piiGuard.maskPhone(title);
             const subtitle = isGroup ? String(data.pushName || data.notifyName || data.senderName || '') : '';
             const allAccs = await Promise.resolve().then(() => store.accounts()).catch(() => [row]);
@@ -1422,6 +1468,7 @@ function create({ dir, siteId, site, apnsPush = null, now = () => Date.now(), sy
               siteId,
               account: row.id,
               chatId: msgChat,
+              customerId: crmPushProfile.customerId || '',
               messageId: String(data.id || ''),
               title,
               subtitle,

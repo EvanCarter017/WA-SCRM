@@ -5616,3 +5616,248 @@ test('40. 1A cross-store isolation gates REPURCHASE_TAG (已签收·待复购关
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('41. S-tier multi-domain dedupe, real customer push name, $0 abandoned catalog estimation & agent checkout domain rewrite', async () => {
+  const { resolveWaChatPushProfile } = require('./crm-hub-sync-bridge.cjs');
+  const dir = makeTempDir('crm-w1-fixes-');
+  const app = await startTestScrmServer(dir);
+  try {
+    const admin = { username: 'admin', role: 'admin', site: 'master', name: 'Admin' };
+    const mango = { username: 'mango', role: 'agent', site: 'mango', name: 'Mango' };
+    const guanghui = { username: 'guanghui', role: 'agent', site: 'guanghui', name: 'Guanghui' };
+    app.crmHub.service.setUserBoundStoreIds('mango', ['s0010']);
+    app.crmHub.service.setUserBoundStoreIds('guanghui', ['s0008', 's0009']);
+    const nowIso = new Date().toISOString();
+
+    // Seed global catalog snapshot with real prices for SKU estimation
+    app.crmHub.db.prepare(`
+      INSERT OR REPLACE INTO crm_catalog_snapshots(
+        scope_key, snapshot_version, etag, currency, source, item_count, generated_at, synced_at, last_checked_at, last_error, payload_json
+      ) VALUES ('global', 'cat_test_41', 'W/"cat_test_41"', 'USD', 'vialcove-hq', 2, ?, ?, ?, '', ?)
+    `).run(nowIso, nowIso, nowIso, JSON.stringify({
+      snapshotVersion: 'cat_test_41',
+      currency: 'USD',
+      items: [
+        { sku: 'LC216', shortCode: 'LC216', productName: 'Lipo-C with Vitamin B12', spec: '10ml*10vials', unitPrice: '69.00', imageUrl: '' },
+        { sku: 'BC5', shortCode: 'BC5', productName: 'BPC-157', spec: '5mg*10vials', unitPrice: '39.00', imageUrl: '' },
+      ],
+    }));
+
+    // Create customer with placeholder main name "WhatsApp 客户" + real first/last + mango WA touchpoint + mango alias
+    app.crmHub.service.ingestStorefrontEvent({
+      eventId: 'evt_41_cust_init',
+      eventType: 'customer.identified',
+      envelope: {
+        storeId: 'v2',
+        storeDomain: 'v2.vialcovepeptides.com',
+        occurredAt: nowIso,
+        customer: {
+          phone: '+17876726684',
+          email: 'jose41@example.com',
+          name: 'WhatsApp 客户',
+          firstName: 'Jose',
+          lastName: 'Bonilla',
+          updatedAt: nowIso,
+        },
+      },
+      nowIso,
+    });
+    const cRow = app.crmHub.db.prepare(`SELECT id FROM crm_customers WHERE primary_phone = '+17876726684'`).get();
+    assert.ok(cRow?.id);
+    const cid = cRow.id;
+    app.crmHub.db.prepare(`
+      INSERT OR REPLACE INTO crm_wa_touchpoints(customer_id, site_id, wa_chat_id, last_message_at, last_preview, last_side)
+      VALUES (?, 'mango', '43658392936660@lid', ?, 'hello', 'in')
+    `).run(cid, nowIso);
+    app.crmHub.db.prepare(`
+      INSERT OR REPLACE INTO crm_customer_agent_profiles(customer_id, agent_site, alias_name, notes, tags_json, updated_at)
+      VALUES (?, 'mango', 'José Bonilla', '', '[]', ?)
+    `).run(cid, nowIso);
+
+    // 1) resolveWaChatPushProfile resolves agent alias instead of bare phone or "WhatsApp 客户"
+    const pushProf = resolveWaChatPushProfile({ dir, siteId: 'mango', chatId: '43658392936660@lid', phone: '+17876726684' });
+    assert.equal(pushProf.customerId, cid);
+    assert.equal(pushProf.displayName, 'José Bonilla');
+
+    // 2) Same paid order arrives 3 times: v2 -> s0001 -> s0010 (dalhoben.com).
+    // Mango must receive ONLY 1 notification, updated in-place to s0010 / dalhoben.com, showing real name "José Bonilla"!
+    const r1 = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_41_paid_v2',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        storeId: 'v2',
+        storeDomain: 'v2.vialcovepeptides.com',
+        occurredAt: nowIso,
+        order: {
+          id: 'v2:vc2_41001',
+          recordKind: 'order',
+          orderNumber: 'PR20261229999',
+          orderStatus: 'paid',
+          amount: '347.90',
+          placedAt: nowIso,
+          paidAt: nowIso,
+          updatedAt: nowIso,
+          customerIdentity: { phone: '+17876726684', email: 'jose41@example.com' },
+        },
+      },
+      nowIso,
+    });
+    assert.equal(r1.upgradeProposal.notifications.length, 1);
+    assert.equal(r1.upgradeProposal.notifications[0].notification.payload.customerName, 'José Bonilla');
+
+    const t2 = new Date(Date.now() + 1000).toISOString();
+    const r2 = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_41_paid_s0001',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        storeId: 's0001',
+        storeDomain: 'vialcovepeptides.com',
+        occurredAt: t2,
+        order: {
+          id: 's0001:vc2_41001',
+          recordKind: 'order',
+          orderNumber: 'PR20261229999',
+          orderStatus: 'paid',
+          amount: '347.90',
+          placedAt: nowIso,
+          paidAt: nowIso,
+          updatedAt: t2,
+          customerIdentity: { phone: '+17876726684', email: 'jose41@example.com' },
+        },
+      },
+      nowIso: t2,
+    });
+    assert.equal(r2.upgradeProposal.notifications.length, 0, 's0001 promotion must NOT duplicate notification to mango');
+
+    const t3 = new Date(Date.now() + 2000).toISOString();
+    const r3 = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_41_paid_s0010',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        storeId: 's0010',
+        storeDomain: 'dalhoben.com',
+        mediaBuyer: 'mangguo',
+        occurredAt: t3,
+        order: {
+          id: 's0010:vc2_41001',
+          recordKind: 'order',
+          orderNumber: 'PR20261229999',
+          orderStatus: 'paid',
+          amount: '347.90',
+          placedAt: nowIso,
+          paidAt: nowIso,
+          updatedAt: t3,
+          customerIdentity: { phone: '+17876726684', email: 'jose41@example.com' },
+        },
+      },
+      nowIso: t3,
+    });
+    assert.equal(r3.upgradeProposal.notifications.length, 0, 's0010 promotion must NOT duplicate notification to mango');
+
+    const mangoNotifs = app.crmHub.service.listNotifications(mango, { status: 'pending' });
+    const orderNotifs = mangoNotifs.items.filter((n) => String(n.detail || '').includes('PR20261229999'));
+    assert.equal(orderNotifs.length, 1, 'Mango must have exactly 1 notification for PR20261229999');
+    assert.equal(orderNotifs[0].storeId, 's0010', 'Existing notification storeId updated in-place to s0010');
+    assert.equal(orderNotifs[0].payload.storeDomain, 'dalhoben.com', 'Existing notification storeDomain updated in-place to dalhoben.com');
+    assert.equal(orderNotifs[0].customerName, 'José Bonilla');
+    assert.ok(orderNotifs[0].detail.includes('dalhoben.com') && orderNotifs[0].detail.includes('José Bonilla'));
+
+    // Also verify a genuinely NEW recipient on promoted private store (guanghui on s0008) DOES get 1 notification
+    const t4 = new Date(Date.now() + 3000).toISOString();
+    const rGh1 = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_41_paid_v2_gh',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        storeId: 'v2',
+        storeDomain: 'v2.vialcovepeptides.com',
+        occurredAt: t4,
+        order: {
+          id: 'v2:vc2_41002',
+          recordKind: 'order',
+          orderNumber: 'PR20261229998',
+          orderStatus: 'paid',
+          amount: '206.90',
+          placedAt: t4,
+          paidAt: t4,
+          updatedAt: t4,
+          customerIdentity: { phone: '+17876726684', email: 'jose41@example.com' },
+        },
+      },
+      nowIso: t4,
+    });
+    assert.equal(rGh1.upgradeProposal.notifications.length, 1); // mango via WA touchpoint
+    const t5 = new Date(Date.now() + 4000).toISOString();
+    const rGh2 = app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_41_paid_s0008_gh',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        storeId: 's0008',
+        storeDomain: 'lumornea.com',
+        mediaBuyer: 'guanghui',
+        occurredAt: t5,
+        order: {
+          id: 'v2:vc2_41002',
+          recordKind: 'order',
+          orderNumber: 'PR20261229998',
+          orderStatus: 'paid',
+          amount: '206.90',
+          placedAt: t4,
+          paidAt: t4,
+          updatedAt: t5,
+          customerIdentity: { phone: '+17876726684', email: 'jose41@example.com' },
+        },
+      },
+      nowIso: t5,
+    });
+    assert.equal(rGh2.upgradeProposal.notifications.length, 1, 'New recipient guanghui gets 1 notification');
+    assert.equal(rGh2.upgradeProposal.notifications[0].target.targetOwner, 'guanghui');
+    assert.equal(rGh2.upgradeProposal.notifications[0].notification.payload.customerName, 'Jose Bonilla', 'Fallback to first+last instead of WhatsApp 客户');
+
+    // 3) $0.00 abandoned lead checkout (chk_v2_lead_*) auto-estimates price from catalog AND rewrites vialmaylin.com to mango's www.dalhoben.com
+    const tAb = new Date(Date.now() + 5000).toISOString();
+    app.crmHub.service.ingestOmsEvent({
+      eventId: 'evt_41_ab_zero',
+      eventType: 'checkout.abandoned',
+      envelope: {
+        storeId: 'v2',
+        storeDomain: 'v2.vialcovepeptides.com',
+        occurredAt: tAb,
+        order: {
+          id: 'v2:chk_v2_lead_41001',
+          recordKind: 'abandoned',
+          checkoutId: 'chk_v2_lead_41001',
+          checkoutUrl: 'https://vialmaylin.com/checkout?restore=eyJ0ZXN0IjoxfQ',
+          orderNumber: '#CHK-V2-41001',
+          orderStatus: 'abandoned',
+          amount: '0.00',
+          placedAt: tAb,
+          updatedAt: tAb,
+          items: [
+            { sku: 'LC216', title: 'LC216', qty: 1, unitPrice: '0.00' },
+            { sku: 'BC5', title: 'BC5', qty: 2, unitPrice: '0.00' },
+          ],
+          customerIdentity: { phone: '+17876726684', email: 'jose41@example.com' },
+        },
+      },
+      nowIso: tAb,
+    });
+
+    const mg360 = app.crmHub.service.getCustomer360(cid, mango);
+    const abOrd = mg360.orders.find((o) => o.omsOrderId === 'v2:chk_v2_lead_41001');
+    assert.ok(abOrd);
+    assert.equal(abOrd.amount, '147.00', 'Estimated 69 + 2*39 = 147.00 from catalog');
+    assert.equal(abOrd.amountEstimated, true);
+    assert.equal(abOrd.items[0].productName, 'Lipo-C with Vitamin B12');
+    assert.equal(abOrd.items[0].unitPrice, '69.00');
+    assert.equal(abOrd.items[0].priceEstimated, true);
+    assert.equal(abOrd.checkoutUrl, 'https://www.dalhoben.com/checkout?restore=eyJ0ZXN0IjoxfQ', 'Rewritten to mango store domain');
+
+    // Admin keeps original unmodified checkoutUrl
+    const adm360 = app.crmHub.service.getCustomer360(cid, admin);
+    const abAdm = adm360.orders.find((o) => o.omsOrderId === 'v2:chk_v2_lead_41001');
+    assert.equal(abAdm.checkoutUrl, 'https://vialmaylin.com/checkout?restore=eyJ0ZXN0IjoxfQ');
+  } finally {
+    await app.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -309,7 +309,7 @@ function createApnsService({ dir, envFile = '', now = () => Date.now(), transpor
     }
   }
 
-  async function notifyIncomingMessage({ siteId, account = '', chatId = '', messageId = '', title = '', subtitle = '', body = '', badge = 1, isGroup = false }) {
+  async function notifyIncomingMessage({ siteId, account = '', chatId = '', customerId = '', messageId = '', title = '', subtitle = '', body = '', badge = 1, isGroup = false }) {
     const cfg = getConfig();
     if (!cfg.configured) return { attempted: 0, sent: 0, skipped: 'not-configured' };
     const devices = registry.listForSite(siteId).filter(d => d.platform === 'ios' && !(isGroup && d.muted_groups));
@@ -330,6 +330,7 @@ function createApnsService({ dir, envFile = '', now = () => Date.now(), transpor
       site: String(siteId || ''),
       account: String(account || ''),
       chatId: String(chatId || ''),
+      customerId: String(customerId || ''),
       messageId: String(messageId || ''),
       isGroup: Boolean(isGroup),
     };

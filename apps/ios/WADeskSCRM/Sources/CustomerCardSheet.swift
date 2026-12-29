@@ -1125,9 +1125,19 @@ struct CustomerCardSheet: View {
                     Spacer(minLength: 6)
 
                     VStack(alignment: .trailing, spacing: 4) {
-                        Text(order.displayAmount)
-                            .font(.subheadline.weight(.bold).monospacedDigit())
-                            .foregroundStyle(order.isAbandoned ? WADeskTheme.warningAmber : .primary)
+                        HStack(spacing: 4) {
+                            if order.amountEstimated {
+                                Text("预估")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundStyle(WADeskTheme.warningAmber)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(WADeskTheme.warningAmber.opacity(0.14), in: Capsule())
+                            }
+                            Text(order.displayAmount)
+                                .font(.subheadline.weight(.bold).monospacedDigit())
+                                .foregroundStyle(order.isAbandoned ? WADeskTheme.warningAmber : .primary)
+                        }
                         Text(order.statusBadgeLabel)
                             .font(.system(size: 10, weight: .bold))
                             .foregroundStyle(badgeColor)
@@ -1328,7 +1338,7 @@ struct CustomerCardSheet: View {
                                     }
                                 }
                                 Spacer()
-                                Text("×\(item.qty)\(item.lineTotal.isEmpty ? (item.unitPrice.isEmpty ? "" : " · $\(item.unitPrice)") : " · $\(item.lineTotal)")")
+                                Text("×\(item.qty)\(item.lineTotal.isEmpty ? (item.unitPrice.isEmpty ? "" : " · $\(item.unitPrice)") : " · $\(item.lineTotal)")\(item.priceEstimated ? " (估)" : "")")
                                     .font(.caption2.monospacedDigit())
                                     .foregroundStyle(.secondary)
                             }

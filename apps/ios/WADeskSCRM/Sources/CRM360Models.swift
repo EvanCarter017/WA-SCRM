@@ -16,9 +16,10 @@ public struct CRMOrderItem: Codable, Sendable, Hashable, Identifiable {
     public let isGift: Bool
     public let giftLabel: String
     public let variant: String
+    public let priceEstimated: Bool
 
     enum CodingKeys: String, CodingKey {
-        case spu, sku, productName, spec, title, name, imageUrl, qty, quantity, unitPrice, price, lineTotal, isGift, giftLabel, variant
+        case spu, sku, productName, spec, title, name, imageUrl, qty, quantity, unitPrice, price, lineTotal, isGift, giftLabel, variant, priceEstimated
     }
 
     public init(from decoder: Decoder) throws {
@@ -40,6 +41,7 @@ public struct CRMOrderItem: Codable, Sendable, Hashable, Identifiable {
         isGift = (try? c.decodeIfPresent(Bool.self, forKey: .isGift)) ?? false
         giftLabel = (try? c.decodeIfPresent(String.self, forKey: .giftLabel)) ?? ""
         variant = (try? c.decodeIfPresent(String.self, forKey: .variant)) ?? ""
+        priceEstimated = (try? c.decodeIfPresent(Bool.self, forKey: .priceEstimated)) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -56,6 +58,7 @@ public struct CRMOrderItem: Codable, Sendable, Hashable, Identifiable {
         try c.encode(isGift, forKey: .isGift)
         try c.encode(giftLabel, forKey: .giftLabel)
         try c.encode(variant, forKey: .variant)
+        try c.encode(priceEstimated, forKey: .priceEstimated)
     }
 
     public var displayName: String {
@@ -190,6 +193,7 @@ public struct CRMOrderRecord: Codable, Sendable, Identifiable, Hashable {
     public let orderStatus: String // paid | abandoned | refunded | partially_refunded | pending | cancelled
     public let fulfillmentStatus: String // delivered | in_transit | out_for_delivery | label_created | unfulfilled | exception | expired | archived
     public let amount: String
+    public let amountEstimated: Bool
     public let refundedAmount: String
     public let currency: String
     public let paymentMethod: String
@@ -208,7 +212,7 @@ public struct CRMOrderRecord: Codable, Sendable, Identifiable, Hashable {
     enum CodingKeys: String, CodingKey {
         case omsOrderId, recordKind, storeId, storeDomain, orderNumber, orderRelationType
         case parentOrderNumber, convertedOrderId, checkoutUrl, orderStatus, fulfillmentStatus
-        case amount, refundedAmount, currency, paymentMethod, mediaBuyer
+        case amount, amountEstimated, refundedAmount, currency, paymentMethod, mediaBuyer
         case placedAt, paidAt, shippedAt, deliveredAt, items, pricing, shipments, recoveryMail, note, updatedAt
     }
 
@@ -226,6 +230,7 @@ public struct CRMOrderRecord: Codable, Sendable, Identifiable, Hashable {
         orderStatus = (try? c.decodeIfPresent(String.self, forKey: .orderStatus)) ?? ""
         fulfillmentStatus = (try? c.decodeIfPresent(String.self, forKey: .fulfillmentStatus)) ?? "unfulfilled"
         amount = Self.decodeMoney(c, key: .amount)
+        amountEstimated = (try? c.decodeIfPresent(Bool.self, forKey: .amountEstimated)) ?? false
         refundedAmount = Self.decodeMoney(c, key: .refundedAmount)
         currency = (try? c.decodeIfPresent(String.self, forKey: .currency)) ?? "USD"
         paymentMethod = (try? c.decodeIfPresent(String.self, forKey: .paymentMethod)) ?? ""

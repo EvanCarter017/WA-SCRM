@@ -422,10 +422,39 @@ function clusterMeetsCTier(fps) {
 }
 
 const ANON_PAID_NAME_PREFIX = '待绑定付款单 · ';
+const GENERIC_CUSTOMER_PLACEHOLDER_NAMES = new Set([
+  'whatsapp 客户',
+  'whatsapp客户',
+  '独立站客户',
+  '新客户',
+  '匿名访客',
+  '匿名客户',
+  'unknown',
+  'customer',
+  'guest',
+]);
+const GENERIC_V2_CHECKOUT_HOSTS = new Set([
+  'vialmaylin.com',
+  'www.vialmaylin.com',
+  'v2.vialcovepeptides.com',
+]);
 
 function isAnonymousPlaceholderName(name, id) {
   const n = String(name || '').trim();
   return !n || n === id || n.startsWith(ANON_PAID_NAME_PREFIX);
+}
+
+function isGenericCustomerPlaceholderName(name, id = '') {
+  const n = String(name || '').trim();
+  if (!n || (id && n === id) || n.startsWith(ANON_PAID_NAME_PREFIX)) return true;
+  return GENERIC_CUSTOMER_PLACEHOLDER_NAMES.has(n.toLowerCase());
+}
+
+function formatFullNameFromRow(row) {
+  if (!row) return '';
+  const parts = [String(row.first_name || '').trim(), String(row.last_name || '').trim()].filter(Boolean);
+  const full = parts.join(' ').trim();
+  return full && !isGenericCustomerPlaceholderName(full, row.id) ? full : '';
 }
 
 function isRealPaidOrderRow(o) {
@@ -751,6 +780,174 @@ function createCrmHubService(db, opts = {}) {
   const catalogFetchImpl = typeof opts.catalogFetchImpl === 'function' ? opts.catalogFetchImpl : fetch;
   const CATALOG_STALE_MS = 24 * 60 * 60 * 1000;
   let catalogSyncInflight = null;
+  let cachedCatalogSkuIndex = { version: '', map: new Map() };
+
+  function getCatalogSkuIndex() {
+    try {
+      const row = db.prepare(`SELECT snapshot_version, payload_json FROM crm_catalog_snapshots WHERE scope_key = 'global'`).get();
+      if (!row || !row.payload_json) return new Map();
+      const ver = String(row.snapshot_version || '');
+      if (ver && cachedCatalogSkuIndex.version === ver && cachedCatalogSkuIndex.map.size > 0) {
+        return cachedCatalogSkuIndex.map;
+      }
+      const payload = safeJsonParse(row.payload_json, {});
+      const items = Array.isArray(payload.items) ? payload.items : [];
+      const map = new Map();
+      const putKey = (rawKey, item) => {
+        const k = String(rawKey || '').trim().toUpperCase();
+        if (!k || map.has(k)) return;
+        map.set(k, item);
+      };
+      for (const it of items) {
+        if (!it || typeof it !== 'object') continue;
+        const priceNum = Number(it.unitPrice ?? it.price ?? 0);
+        if (!Number.isFinite(priceNum) || priceNum <= 0) continue;
+        const norm = {
+          sku: String(it.sku || it.shortCode || '').trim(),
+          productName: String(it.productName || it.displayTitle || it.sku || '').trim(),
+          spec: String(it.spec || '').trim(),
+          unitPrice: priceNum.toFixed(2),
+          imageUrl: String(it.imageUrl || '').trim(),
+        };
+        putKey(it.sku, norm);
+        putKey(it.shortCode, norm);
+        if (Array.isArray(it.aliases)) {
+          for (const al of it.aliases) putKey(al, norm);
+        }
+      }
+      cachedCatalogSkuIndex = { version: ver || String(Date.now()), map };
+      return map;
+    } catch {
+      return new Map();
+    }
+  }
+
+  function enrichZeroAmountAbandonedOrder(rawAmount, rawItems, isAbandoned) {
+    const items = Array.isArray(rawItems) ? rawItems : [];
+    const baseAmt = Number(rawAmount || 0);
+    if (!isAbandoned || (Number.isFinite(baseAmt) && baseAmt > 0) || items.length === 0) {
+      return { amount: String(rawAmount || '0.00'), amountEstimated: false, items };
+    }
+    const skuIndex = getCatalogSkuIndex();
+    if (!skuIndex || skuIndex.size === 0) {
+      return { amount: String(rawAmount || '0.00'), amountEstimated: false, items };
+    }
+    let estTotal = 0;
+    let matchedAny = false;
+    const enrichedItems = items.map((it) => {
+      if (!it || typeof it !== 'object') return it;
+      const qty = Math.max(1, Math.trunc(Number(it.qty ?? it.quantity ?? 1) || 1));
+      const existingPrice = Number(it.unitPrice ?? it.price ?? 0);
+      if (Number.isFinite(existingPrice) && existingPrice > 0) {
+        estTotal += existingPrice * qty;
+        return it;
+      }
+      const skuKey = String(it.sku || it.shortCode || it.title || '').trim().toUpperCase();
+      const hit = skuKey ? skuIndex.get(skuKey) : null;
+      if (!hit) return it;
+      matchedAny = true;
+      const unitNum = Number(hit.unitPrice);
+      const lineTotal = (unitNum * qty).toFixed(2);
+      estTotal += unitNum * qty;
+      const rawTitle = String(it.title || '').trim();
+      const bareSkuTitle = !rawTitle || rawTitle.toUpperCase() === skuKey;
+      const resolvedTitle = bareSkuTitle ? hit.productName : rawTitle;
+      const rawImg = String(it.imageUrl || it.image_url || it.thumbnail || hit.imageUrl || '').trim();
+      const proxiedImg = rawImg ? registerCatalogImageUrl(rawImg) : '';
+      return {
+        ...it,
+        title: resolvedTitle,
+        productName: String(it.productName || '').trim() || hit.productName,
+        spec: String(it.spec || it.variant || '').trim() || hit.spec,
+        unitPrice: hit.unitPrice,
+        lineTotal,
+        priceEstimated: true,
+        ...(proxiedImg ? { imageUrl: proxiedImg } : {}),
+      };
+    });
+    if (!matchedAny || estTotal <= 0) {
+      return { amount: String(rawAmount || '0.00'), amountEstimated: false, items };
+    }
+    return {
+      amount: estTotal.toFixed(2),
+      amountEstimated: true,
+      items: enrichedItems,
+    };
+  }
+
+  function resolveAgentCheckoutDomain(user, preferredStoreIds = []) {
+    if (!user || isSupRole(user)) return '';
+    const boundIds = getUserBoundStoreIds(user);
+    if (!Array.isArray(boundIds) || boundIds.length === 0) return '';
+    const privateIds = boundIds.filter((sid) => sid && !isPublicStandardStoreId(sid));
+    if (privateIds.length === 0) return '';
+    const ph = privateIds.map(() => '?').join(', ');
+    const rows = db.prepare(`SELECT store_id, store_domain FROM crm_stores WHERE store_id IN (${ph}) AND enabled = 1 ORDER BY store_id ASC`).all(...privateIds);
+    if (!rows.length) return '';
+    const byId = new Map(rows.map((r) => [String(r.store_id), String(r.store_domain || '').trim().toLowerCase()]));
+    for (const sid of preferredStoreIds) {
+      const hit = byId.get(String(sid || '').trim());
+      if (hit) return hit;
+    }
+    return String(rows[0].store_domain || '').trim().toLowerCase();
+  }
+
+  function rewriteCheckoutUrlForViewer(rawUrl, user, preferredStoreIds = []) {
+    const clean = String(rawUrl || '').trim();
+    if (!clean) return clean || null;
+    const targetDomain = resolveAgentCheckoutDomain(user, preferredStoreIds);
+    if (!targetDomain) return clean;
+    try {
+      const u = new URL(clean);
+      const hostLow = u.hostname.toLowerCase();
+      if (!GENERIC_V2_CHECKOUT_HOSTS.has(hostLow)) return clean;
+      if (!u.pathname.toLowerCase().startsWith('/checkout')) return clean;
+      const dotCount = (targetDomain.match(/\./g) || []).length;
+      u.hostname = dotCount === 1 ? `www.${targetDomain}` : targetDomain;
+      return u.toString();
+    } catch {
+      return clean;
+    }
+  }
+
+  function resolveBestCustomerDisplayName(root, members = [], recipientAgentKey = '') {
+    const memberList = Array.isArray(members) && members.length ? members : (root ? [root] : []);
+    const memberIds = memberList.map((m) => m?.id).filter(Boolean);
+    const cleanAgent = canonicalizeAgent(recipientAgentKey);
+    if (cleanAgent && memberIds.length > 0) {
+      const ph = memberIds.map(() => '?').join(', ');
+      const aliasRow = db.prepare(`
+        SELECT alias_name FROM crm_customer_agent_profiles
+        WHERE customer_id IN (${ph}) AND lower(agent_site) = ? AND trim(alias_name) != ''
+        ORDER BY updated_at DESC LIMIT 1
+      `).get(...memberIds, cleanAgent);
+      const alias = String(aliasRow?.alias_name || '').trim();
+      if (alias && !isGenericCustomerPlaceholderName(alias, root?.id)) return alias;
+    }
+    if (root && !isGenericCustomerPlaceholderName(root.name, root.id)) {
+      return String(root.name).trim();
+    }
+    for (const m of [root, ...memberList]) {
+      const full = formatFullNameFromRow(m);
+      if (full) return full;
+    }
+    for (const m of memberList) {
+      if (m && !isGenericCustomerPlaceholderName(m.name, m.id)) {
+        return String(m.name).trim();
+      }
+    }
+    if (!cleanAgent && memberIds.length > 0) {
+      const ph = memberIds.map(() => '?').join(', ');
+      const anyAlias = db.prepare(`
+        SELECT alias_name FROM crm_customer_agent_profiles
+        WHERE customer_id IN (${ph}) AND trim(alias_name) != ''
+        ORDER BY updated_at DESC LIMIT 1
+      `).get(...memberIds);
+      const alias = String(anyAlias?.alias_name || '').trim();
+      if (alias && !isGenericCustomerPlaceholderName(alias, root?.id)) return alias;
+    }
+    return String(root?.primary_phone || root?.primary_email || root?.name || root?.id || '').trim();
+  }
   const posterTokenCache = new Map(); // posterToken -> { ownerUsername, customerId, storeId, imageUrl, filename, mimeType, buffer, expiresAtMs, createdAtMs }
   const POSTER_MAX_CACHE = 150;
   const POSTER_MAX_BYTES = 10 * 1024 * 1024;
@@ -1031,6 +1228,7 @@ function createCrmHubService(db, opts = {}) {
     storeId = '',
     storeDomain = '',
     refKey = '',
+    orderDedupId = '',
     eventKind = 'activity',
     forceNotify = false,
     occurredAt = new Date().toISOString(),
@@ -1042,7 +1240,7 @@ function createCrmHubService(db, opts = {}) {
     const { rootId, memberIds } = resolveCluster(customerId);
     if (!rootId || memberIds.length === 0) return null;
     const ph = memberIds.map(() => '?').join(', ');
-    const members = db.prepare(`SELECT id, name, primary_phone, primary_email, tier, customer_status FROM crm_customers WHERE id IN (${ph})`).all(...memberIds);
+    const members = db.prepare(`SELECT id, name, first_name, last_name, primary_phone, primary_email, tier, customer_status FROM crm_customers WHERE id IN (${ph})`).all(...memberIds);
     const root = members.find((m) => m.id === rootId) || members[0];
     if (!root) return null;
 
@@ -1102,31 +1300,64 @@ function createCrmHubService(db, opts = {}) {
     }
 
     const cleanRef = String(refKey || '').trim();
+    const cleanOrderDedup = String(orderDedupId || '').trim();
     const recipients = targets.length > 0 ? targets : [''];
-    const custName = root.name || root.primary_phone || root.primary_email || rootId;
     const kind = shouldUpgradeTier ? 'tier_auto_upgraded' : 'customer_activity';
     const title = shouldUpgradeTier
       ? `已自动升级：${currentTier} → ${finalTier}`
       : (eventKind === 'paid' ? `老客新成交（${finalTier} 级）` : eventKind === 'abandoned' ? `老客新弃单（${finalTier} 级）` : `客户新动态（${finalTier} 级）`);
-    const detail = `${custName} · ${reason}${storeDomain ? ` (${storeDomain})` : ''}`;
-    const payload = {
-      customerName: custName,
-      customerPhone: root.primary_phone || null,
-      customerEmail: root.primary_email || null,
-      currentTier,
-      fromTier: currentTier,
-      toTier: finalTier,
-      proposedTier: finalTier,
-      autoUpgraded: shouldUpgradeTier,
-      eventKind,
-      reason,
-      storeId,
-      storeDomain,
-      occurredAt,
-    };
 
     const createdList = [];
     for (const targetOwner of recipients) {
+      const custName = resolveBestCustomerDisplayName(root, members, targetOwner);
+      const detail = `${custName} · ${reason}${storeDomain ? ` (${storeDomain})` : ''}`;
+      const payload = {
+        customerName: custName,
+        customerPhone: root.primary_phone || null,
+        customerEmail: root.primary_email || null,
+        currentTier,
+        fromTier: currentTier,
+        toTier: finalTier,
+        proposedTier: finalTier,
+        autoUpgraded: shouldUpgradeTier,
+        eventKind,
+        reason,
+        storeId,
+        storeDomain,
+        occurredAt,
+      };
+      if (cleanOrderDedup && eventKind === 'paid') {
+        const baseOrderRef = `oms:${cleanOrderDedup}:S`;
+        const legacyOrderLike = `oms:${cleanOrderDedup}:%:S`;
+        const existingOrderNotif = db.prepare(`
+          SELECT * FROM crm_notifications
+          WHERE customer_id = ? AND target_owner = ? AND (ref_key = ? OR ref_key LIKE ?)
+          ORDER BY created_at ASC LIMIT 1
+        `).get(rootId, targetOwner, baseOrderRef, legacyOrderLike);
+        if (existingOrderNotif) {
+          // Order attribution promoted (e.g. v2 -> s0001 -> s0010): refresh store/domain & real name in-place
+          // without emitting a duplicate notification or re-firing APNs to the same agent!
+          const prevSpec = getStoreSpecificity(existingOrderNotif.store_id);
+          const nextSpec = getStoreSpecificity(storeId);
+          if (storeId && (nextSpec >= prevSpec || !existingOrderNotif.store_id)) {
+            const prevPayload = safeJsonParse(existingOrderNotif.payload_json, {});
+            const mergedPayload = {
+              ...prevPayload,
+              customerName: custName || prevPayload.customerName,
+              storeId,
+              storeDomain: storeDomain || prevPayload.storeDomain || '',
+            };
+            const mergedReason = prevPayload.reason || reason;
+            const mergedDetail = `${mergedPayload.customerName || custName} · ${mergedReason}${mergedPayload.storeDomain ? ` (${mergedPayload.storeDomain})` : ''}`;
+            db.prepare(`
+              UPDATE crm_notifications
+              SET store_id = ?, detail = ?, payload_json = ?, updated_at = ?
+              WHERE id = ?
+            `).run(storeId, mergedDetail, JSON.stringify(mergedPayload), nowIso, existingOrderNotif.id);
+          }
+          continue;
+        }
+      }
       if (cleanRef) {
         const dup = db.prepare(`
           SELECT id FROM crm_notifications
@@ -1136,12 +1367,13 @@ function createCrmHubService(db, opts = {}) {
         if (dup) continue;
       }
       const id = `ntf_${crypto.randomUUID().replace(/-/g, '')}`;
+      const storedRefKey = (cleanOrderDedup && eventKind === 'paid') ? `oms:${cleanOrderDedup}:S` : cleanRef;
       db.prepare(`
         INSERT INTO crm_notifications(
           id, kind, customer_id, store_id, target_owner, is_broadcast, status,
           title, detail, payload_json, ref_key, created_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, 0, 'pending', ?, ?, ?, ?, ?, ?)
-      `).run(id, kind, rootId, storeId, targetOwner, title, detail, JSON.stringify(payload), cleanRef, nowIso, nowIso);
+      `).run(id, kind, rootId, storeId, targetOwner, title, detail, JSON.stringify(payload), storedRefKey, nowIso, nowIso);
       const row = db.prepare(`SELECT * FROM crm_notifications WHERE id = ?`).get(id);
       const formatted = formatNotificationRow(row);
       createdList.push({
@@ -3881,7 +4113,6 @@ function createCrmHubService(db, opts = {}) {
         const ordAmtNum = Number(effectiveAmount || 0);
         const wasRealPaid = Boolean(existing && isRealPaidOrderRow(existing));
         const promotedFromFallbackStore = Boolean(
-          matchedByOrderNumber &&
           existing &&
           wasRealPaid &&
           existingStoreSpec < incomingStoreSpec &&
@@ -3904,7 +4135,8 @@ function createCrmHubService(db, opts = {}) {
             reason: `新成交订单 ${ordNum} ($${effectiveAmount})`,
             storeId: effectiveStore.storeId,
             storeDomain: effectiveStore.storeDomain,
-            refKey: promotedFromFallbackStore ? `oms:${order.id}:${effectiveStore.storeId}:S` : `oms:${order.id}:S`,
+            refKey: `oms:${order.id}:S`,
+            orderDedupId: order.id,
             eventKind: 'paid',
             forceNotify: true,
             occurredAt: order.paidAt || order.placedAt || incomingUpdatedAt,
@@ -5477,8 +5709,21 @@ function createCrmHubService(db, opts = {}) {
     const birthday = members.map((m) => m.birthday).find(Boolean) || null;
     const language = members.map((m) => m.language).find(Boolean) || null;
 
+    const customerPreferredStores = Array.from(new Set([
+      ...touchpoints.map((tp) => tp.store_id),
+      ...orders.map((o) => o.store_id),
+    ].filter(Boolean)));
     const parsedOrders = orders.map((o) => {
       const rawShipAddr = safeJsonParse(o.shipping_address_json, null);
+      const baseItems = safeJsonParse(o.items_json, []).map((it) => {
+        if (!it || typeof it !== 'object') return it;
+        const rawImg = String(it.imageUrl || it.image_url || it.thumbnail || '').trim();
+        if (!rawImg) return it;
+        const proxied = registerCatalogImageUrl(rawImg);
+        return proxied && proxied !== it.imageUrl ? { ...it, imageUrl: proxied } : it;
+      });
+      const isAbandonedOrder = o.record_kind === 'abandoned' || o.order_status === 'abandoned';
+      const enriched = enrichZeroAmountAbandonedOrder(o.amount, baseItems, isAbandonedOrder);
       return {
         omsOrderId: o.oms_order_id,
         recordKind: o.record_kind,
@@ -5486,7 +5731,7 @@ function createCrmHubService(db, opts = {}) {
         storeDomain: o.store_domain,
         externalOrderId: o.external_order_id,
         checkoutId: o.checkout_id,
-        checkoutUrl: o.checkout_url,
+        checkoutUrl: rewriteCheckoutUrlForViewer(o.checkout_url, user, customerPreferredStores),
         orderNumber: o.order_number,
         orderRelationType: o.order_relation_type,
         parentOrderNumber: o.parent_order_number,
@@ -5494,7 +5739,8 @@ function createCrmHubService(db, opts = {}) {
         convertedOrderId: o.converted_order_id,
         orderStatus: o.order_status,
         fulfillmentStatus: o.fulfillment_status,
-        amount: o.amount,
+        amount: enriched.amount,
+        amountEstimated: enriched.amountEstimated,
         refundedAmount: o.refunded_amount,
         currency: o.currency,
         paymentMethod: o.payment_method,
@@ -5503,13 +5749,7 @@ function createCrmHubService(db, opts = {}) {
         paidAt: o.paid_at,
         shippedAt: o.shipped_at,
         deliveredAt: o.delivered_at,
-        items: safeJsonParse(o.items_json, []).map((it) => {
-          if (!it || typeof it !== 'object') return it;
-          const rawImg = String(it.imageUrl || it.image_url || it.thumbnail || '').trim();
-          if (!rawImg) return it;
-          const proxied = registerCatalogImageUrl(rawImg);
-          return proxied && proxied !== it.imageUrl ? { ...it, imageUrl: proxied } : it;
-        }),
+        items: enriched.items,
         pricing: safeJsonParse(o.pricing_json, {}),
         shipments: safeJsonParse(o.shipments_json, []),
         relatedChildOrders: safeJsonParse(o.related_child_orders_json, []),
@@ -5729,24 +5969,30 @@ function createCrmHubService(db, opts = {}) {
         shippingStatus: l.shipping_status,
         migratedAt: l.migrated_at,
       })),
-      todos: todos.map((t) => ({
-        id: t.id,
-        storeId: t.store_id,
-        assignedSite: t.assigned_site,
-        kind: t.kind,
-        status: t.status,
-        priority: t.priority,
-        badge: t.badge,
-        refOrderId: t.ref_order_id,
-        refTrackingNumber: t.ref_tracking_number,
-        dueAt: t.due_at,
-        activatedAt: t.activated_at,
-        resolvedAt: t.resolved_at,
-        resolvedReason: t.resolved_reason,
-        title: vm.bodyMasking ? piiGuard.maskBodyText(t.title) : t.title,
-        detail: sanitizeTodoDetailForViewer(safeJsonParse(t.detail_json, {}), vm),
-        createdAt: t.created_at,
-      })),
+      todos: todos.map((t) => {
+        const rawDet = safeJsonParse(t.detail_json, {});
+        if (rawDet && typeof rawDet === 'object' && rawDet.checkoutUrl) {
+          rawDet.checkoutUrl = rewriteCheckoutUrlForViewer(rawDet.checkoutUrl, user, customerPreferredStores);
+        }
+        return {
+          id: t.id,
+          storeId: t.store_id,
+          assignedSite: t.assigned_site,
+          kind: t.kind,
+          status: t.status,
+          priority: t.priority,
+          badge: t.badge,
+          refOrderId: t.ref_order_id,
+          refTrackingNumber: t.ref_tracking_number,
+          dueAt: t.due_at,
+          activatedAt: t.activated_at,
+          resolvedAt: t.resolved_at,
+          resolvedReason: t.resolved_reason,
+          title: vm.bodyMasking ? piiGuard.maskBodyText(t.title) : t.title,
+          detail: sanitizeTodoDetailForViewer(rawDet, vm),
+          createdAt: t.created_at,
+        };
+      }),
       linkedIdentities,
       timeline: timeline.map((e) => {
         const meta = sanitizeTodoDetailForViewer(safeJsonParse(e.meta_json, {}), vm);
@@ -6851,7 +7097,8 @@ function createCrmHubService(db, opts = {}) {
     let rows;
     if (boundStores === null) {
       rows = db.prepare(`
-        SELECT t.*, c.name AS customer_name, c.primary_phone, c.primary_email,
+        SELECT t.*, c.name AS customer_name, c.first_name, c.last_name, c.primary_phone, c.primary_email,
+               o.amount AS order_amount, o.items_json AS order_items_json, o.checkout_url AS order_checkout_url,
                o.recovery_mail_status, o.recovery_mail_stage, o.recovery_mail_sent_at, o.recovery_mail_clicked_at, o.recovery_mail_meta_json
         FROM crm_todos t
         JOIN crm_customers c ON c.id = t.customer_id
@@ -6870,7 +7117,8 @@ function createCrmHubService(db, opts = {}) {
         ? `t.store_id IN (${publicStoreArr.map(() => '?').join(', ')})`
         : '0';
       const rawRows = db.prepare(`
-        SELECT t.*, c.name AS customer_name, c.primary_phone, c.primary_email,
+        SELECT t.*, c.name AS customer_name, c.first_name, c.last_name, c.primary_phone, c.primary_email,
+               o.amount AS order_amount, o.items_json AS order_items_json, o.checkout_url AS order_checkout_url,
                o.recovery_mail_status, o.recovery_mail_stage, o.recovery_mail_sent_at, o.recovery_mail_clicked_at, o.recovery_mail_meta_json
         FROM crm_todos t
         JOIN crm_customers c ON c.id = t.customer_id
@@ -6903,33 +7151,54 @@ function createCrmHubService(db, opts = {}) {
       }).slice(0, 200);
     }
     const vm = getViewerMode(user);
-    return rows.map((r) => ({
-      id: r.id,
-      customerId: resolveCluster(r.customer_id).rootId,
-      customerName: vm.isMasked ? piiGuard.maskDisplayName(r.customer_name, { fallbackPhone: r.primary_phone, fallbackEmail: r.primary_email }) : r.customer_name,
-      customerPhone: r.primary_phone ? (vm.isMasked ? piiGuard.maskPhone(r.primary_phone) : r.primary_phone) : null,
-      customerEmail: r.primary_email ? (vm.isMasked ? piiGuard.maskEmail(r.primary_email) : r.primary_email) : null,
-      storeId: r.store_id,
-      assignedSite: r.assigned_site,
-      kind: r.kind,
-      status: r.status,
-      priority: r.priority,
-      badge: r.badge,
-      refOrderId: r.ref_order_id,
-      refTrackingNumber: r.ref_tracking_number,
-      dueAt: r.due_at,
-      activatedAt: r.activated_at,
-      title: vm.bodyMasking ? piiGuard.maskBodyText(r.title) : r.title,
-      detail: sanitizeTodoDetailForViewer(safeJsonParse(r.detail_json, {}), vm),
-      recoveryMail: sanitizeRecoveryMailMeta({
-        ...safeJsonParse(r.recovery_mail_meta_json, {}),
-        status: r.recovery_mail_status || undefined,
-        stage: r.recovery_mail_stage || undefined,
-        lastSentAt: r.recovery_mail_sent_at || undefined,
-        clickedAt: r.recovery_mail_clicked_at || undefined,
-      }),
-      createdAt: r.created_at,
-    }));
+    const viewerAgent = isSupRole(user) ? '' : agentKeyOf(user);
+    return rows.map((r) => {
+      const rootCid = resolveCluster(r.customer_id).rootId;
+      const bestName = resolveBestCustomerDisplayName(
+        { id: rootCid, name: r.customer_name, first_name: r.first_name, last_name: r.last_name, primary_phone: r.primary_phone, primary_email: r.primary_email },
+        [{ id: r.customer_id, name: r.customer_name, first_name: r.first_name, last_name: r.last_name, primary_phone: r.primary_phone, primary_email: r.primary_email }],
+        viewerAgent
+      );
+      const det = safeJsonParse(r.detail_json, {});
+      if (det && typeof det === 'object') {
+        const rawUrl = det.checkoutUrl || r.order_checkout_url || '';
+        if (rawUrl) det.checkoutUrl = rewriteCheckoutUrlForViewer(rawUrl, user, [r.store_id]);
+        if (r.kind === 'abandoned_checkout' && Number(det.amount || r.order_amount || 0) <= 0 && r.order_items_json) {
+          const est = enrichZeroAmountAbandonedOrder(det.amount || r.order_amount || '0.00', safeJsonParse(r.order_items_json, []), true);
+          if (est.amountEstimated) {
+            det.amount = est.amount;
+            det.amountEstimated = true;
+          }
+        }
+      }
+      return {
+        id: r.id,
+        customerId: rootCid,
+        customerName: vm.isMasked ? piiGuard.maskDisplayName(bestName, { firstName: r.first_name, lastName: r.last_name, fallbackPhone: r.primary_phone, fallbackEmail: r.primary_email }) : bestName,
+        customerPhone: r.primary_phone ? (vm.isMasked ? piiGuard.maskPhone(r.primary_phone) : r.primary_phone) : null,
+        customerEmail: r.primary_email ? (vm.isMasked ? piiGuard.maskEmail(r.primary_email) : r.primary_email) : null,
+        storeId: r.store_id,
+        assignedSite: r.assigned_site,
+        kind: r.kind,
+        status: r.status,
+        priority: r.priority,
+        badge: r.badge,
+        refOrderId: r.ref_order_id,
+        refTrackingNumber: r.ref_tracking_number,
+        dueAt: r.due_at,
+        activatedAt: r.activated_at,
+        title: vm.bodyMasking ? piiGuard.maskBodyText(r.title) : r.title,
+        detail: sanitizeTodoDetailForViewer(det, vm),
+        recoveryMail: sanitizeRecoveryMailMeta({
+          ...safeJsonParse(r.recovery_mail_meta_json, {}),
+          status: r.recovery_mail_status || undefined,
+          stage: r.recovery_mail_stage || undefined,
+          lastSentAt: r.recovery_mail_sent_at || undefined,
+          clickedAt: r.recovery_mail_clicked_at || undefined,
+        }),
+        createdAt: r.created_at,
+      };
+    });
   }
 
   function resolveTodo(todoId, { status = 'resolved', reason = '' }, user) {
@@ -7010,7 +7279,7 @@ function createCrmHubService(db, opts = {}) {
 
     const whereStatus = st === 'all' ? '1=1' : 'n.status = ?';
     const baseSql = `
-      SELECT n.*, c.name AS customer_name, c.primary_phone, c.primary_email
+      SELECT n.*, c.name AS customer_name, c.first_name, c.last_name, c.primary_phone, c.primary_email
       FROM crm_notifications n
       LEFT JOIN crm_customers c ON c.id = n.customer_id
       WHERE ${whereStatus}
@@ -7038,8 +7307,30 @@ function createCrmHubService(db, opts = {}) {
     }
 
     const vm = getViewerMode(user);
+    const viewerAgent = isSup ? '' : agentKeyOf(user);
     return {
-      items: rows.map((r) => formatNotificationForViewer(formatNotificationRow(r), vm)),
+      items: rows.map((r) => {
+        const formatted = formatNotificationRow(r);
+        if (formatted && r.customer_id) {
+          const bestName = resolveBestCustomerDisplayName(
+            { id: r.customer_id, name: r.customer_name, first_name: r.first_name, last_name: r.last_name, primary_phone: r.primary_phone, primary_email: r.primary_email },
+            [{ id: r.customer_id, name: r.customer_name, first_name: r.first_name, last_name: r.last_name, primary_phone: r.primary_phone, primary_email: r.primary_email }],
+            viewerAgent || r.target_owner || ''
+          );
+          if (bestName && !isGenericCustomerPlaceholderName(bestName, r.customer_id)) {
+            if (isGenericCustomerPlaceholderName(formatted.customerName, r.customer_id)) {
+              formatted.customerName = bestName;
+            }
+            if (formatted.detail && /^WhatsApp\s*客户\s*·/.test(formatted.detail)) {
+              formatted.detail = formatted.detail.replace(/^WhatsApp\s*客户(\s*·)/, `${bestName}$1`);
+            }
+            if (formatted.payload && isGenericCustomerPlaceholderName(formatted.payload.customerName, r.customer_id)) {
+              formatted.payload = { ...formatted.payload, customerName: bestName };
+            }
+          }
+        }
+        return formatNotificationForViewer(formatted, vm);
+      }),
       pendingCount,
     };
   }
