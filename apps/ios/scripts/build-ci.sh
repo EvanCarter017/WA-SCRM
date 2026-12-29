@@ -215,13 +215,17 @@ for bid in wanted_bundles:
     uuid = attrs["uuid"]
     name = attrs["name"]
     raw = base64.b64decode(attrs["profileContent"])
-    for target_dir in [
-        os.path.expanduser("~/Library/MobileDevice/Provisioning Profiles"),
-        os.path.expanduser("~/Library/Developer/Xcode/UserData/Provisioning Profiles"),
-    ]:
-        os.makedirs(target_dir, exist_ok=True)
-        with open(os.path.join(target_dir, f"{uuid}.mobileprovision"), "wb") as f:
-            f.write(raw)
+    # Xcode 16+ stores provisioning profiles exclusively in ~/Library/Developer/Xcode/UserData/Provisioning Profiles.
+    # Having a duplicate copy of the same UUID in legacy ~/Library/MobileDevice/Provisioning Profiles causes
+    # DVTProvisioningProfileManager to delete one copy mid-build, breaking ProcessProductPackaging on extensions.
+    legacy_dir = os.path.expanduser("~/Library/MobileDevice/Provisioning Profiles")
+    legacy_file = os.path.join(legacy_dir, f"{uuid}.mobileprovision")
+    if os.path.exists(legacy_file):
+        os.remove(legacy_file)
+    xcode_dir = os.path.expanduser("~/Library/Developer/Xcode/UserData/Provisioning Profiles")
+    os.makedirs(xcode_dir, exist_ok=True)
+    with open(os.path.join(xcode_dir, f"{uuid}.mobileprovision"), "wb") as f:
+        f.write(raw)
     has_comm = b"com.apple.developer.usernotifications.communication" in raw
     out[bid] = {"uuid": uuid, "name": name, "hasCommunication": has_comm}
 
