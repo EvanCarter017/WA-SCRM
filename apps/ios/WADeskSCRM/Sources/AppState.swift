@@ -1267,7 +1267,7 @@ final class AppState {
         async let notifsTask: Void = refreshNotifications(status: "pending", silent: true)
         async let emailsTask: Void = refreshEmailThreads(silent: true, timeout: 15)
         async let todosTask: Void = refreshCRMTodos(status: "active", silent: true)
-        async let salesTask: Void = refreshTodaySalesLiveActivity(forceStart: false)
+        async let salesTask: Bool = refreshTodaySalesLiveActivity(forceStart: false)
         _ = await (chatsTask, notifsTask, emailsTask, todosTask, salesTask)
         syncAppIconBadge()
     }

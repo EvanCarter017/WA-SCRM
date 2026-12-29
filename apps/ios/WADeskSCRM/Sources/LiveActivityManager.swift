@@ -1,4 +1,4 @@
-import ActivityKit
+@preconcurrency import ActivityKit
 import Foundation
 import Observation
 
@@ -178,8 +178,9 @@ final class LiveActivityManager {
     private func observeUpdateToken(for activity: Activity<SalesTickerAttributes>) {
         let actId = activity.id
         perActivityTokenTasks[actId]?.cancel()
+        nonisolated(unsafe) let act = activity
         perActivityTokenTasks[actId] = Task { [weak self] in
-            for await tokenData in activity.pushTokenUpdates {
+            for await tokenData in act.pushTokenUpdates {
                 guard !Task.isCancelled else { break }
                 let hex = PushPayloadParser.hexToken(from: tokenData)
                 await self?.uploadToken(hex, kind: "activity_update", activityId: actId)
@@ -206,12 +207,14 @@ final class LiveActivityManager {
         // If an activity already exists for the same dayKey, update it cleanly in-place; if stale day, replace it.
         let existing = Activity<SalesTickerAttributes>.activities
         if let current = existing.first(where: { $0.attributes.dayKey == summary.dayKey }) {
-            await current.update(content)
-            observeUpdateToken(for: current)
+            nonisolated(unsafe) let actToUpdate = current
+            await actToUpdate.update(content)
+            observeUpdateToken(for: actToUpdate)
             return true
         }
         for stale in existing {
-            await stale.end(nil, dismissalPolicy: .immediate)
+            nonisolated(unsafe) let actToEnd = stale
+            await actToEnd.end(nil, dismissalPolicy: .immediate)
         }
 
         guard forceStart || summary.todayOrderCount > 0 else { return false }
@@ -232,7 +235,8 @@ final class LiveActivityManager {
         let existing = Activity<SalesTickerAttributes>.activities
         for act in existing {
             let actId = act.id
-            await act.end(nil, dismissalPolicy: .immediate)
+            nonisolated(unsafe) let actToEnd = act
+            await actToEnd.end(nil, dismissalPolicy: .immediate)
             perActivityTokenTasks[actId]?.cancel()
             perActivityTokenTasks.removeValue(forKey: actId)
             if let api = boundAPI {
