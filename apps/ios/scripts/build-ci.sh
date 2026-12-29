@@ -155,11 +155,15 @@ if [[ "$MODE" == "testflight" || "$MODE" == "ad-hoc" ]]; then
     PROFILE_TYPE="IOS_APP_ADHOC"
   fi
 
-  echo "==> [2.5/4] Downloading active ${PROFILE_TYPE} provisioning profile for ${BUNDLE_ID} via ASC API"
-  PROFILE_META="$(python3 - "$KEY_PATH" "$ASC_KEY_ID" "$ASC_ISSUER_ID" "$BUNDLE_ID" "$PROFILE_TYPE" <<'PY'
+  NSE_BUNDLE_ID="${BUNDLE_ID}.NotificationService"
+  WIDGET_BUNDLE_ID="${BUNDLE_ID}.Widgets"
+
+  echo "==> [2.5/4] Downloading active ${PROFILE_TYPE} provisioning profiles for App + NotificationService + Widgets via ASC API"
+  PROFILES_JSON="$(python3 - "$KEY_PATH" "$ASC_KEY_ID" "$ASC_ISSUER_ID" "$PROFILE_TYPE" "$BUNDLE_ID" "$NSE_BUNDLE_ID" "$WIDGET_BUNDLE_ID" <<'PY'
 import base64, json, os, subprocess, sys, time, urllib.request
 
-key_path, key_id, issuer_id, bundle_id, profile_type = sys.argv[1:6]
+key_path, key_id, issuer_id, profile_type = sys.argv[1:5]
+wanted_bundles = sys.argv[5:]
 
 def b64u(b: bytes) -> str:
     return base64.urlsafe_b64encode(b).rstrip(b"=").decode("ascii")
@@ -186,7 +190,7 @@ signing_input = f"{header}.{payload}".encode("ascii")
 der_sig = subprocess.check_output(["openssl", "dgst", "-sha256", "-sign", key_path], input=signing_input)
 jwt = f"{header}.{payload}.{b64u(der_to_p1363(der_sig))}"
 
-url = f"https://api.appstoreconnect.apple.com/v1/profiles?filter[profileType]={profile_type}&filter[profileState]=ACTIVE&include=bundleId&limit=50"
+url = f"https://api.appstoreconnect.apple.com/v1/profiles?filter[profileType]={profile_type}&filter[profileState]=ACTIVE&include=bundleId&limit=100"
 req = urllib.request.Request(url, headers={"Authorization": f"Bearer {jwt}"})
 with urllib.request.urlopen(req, timeout=30) as resp:
     data = json.loads(resp.read().decode("utf-8"))
@@ -196,36 +200,70 @@ for inc in data.get("included", []):
     if inc.get("type") == "bundleIds":
         bundle_map[inc["id"]] = inc.get("attributes", {}).get("identifier", "")
 
-chosen = None
-for prof in data.get("data", []):
-    rel_id = prof.get("relationships", {}).get("bundleId", {}).get("data", {}).get("id", "")
-    if bundle_map.get(rel_id) == bundle_id:
-        chosen = prof
-        break
+out = {}
+for bid in wanted_bundles:
+    chosen = None
+    for prof in data.get("data", []):
+        rel_id = prof.get("relationships", {}).get("bundleId", {}).get("data", {}).get("id", "")
+        if bundle_map.get(rel_id) == bid:
+            chosen = prof
+            break
+    if not chosen:
+        sys.stderr.write(f"ERROR: No ACTIVE {profile_type} provisioning profile found for {bid}\n")
+        sys.exit(1)
+    attrs = chosen["attributes"]
+    uuid = attrs["uuid"]
+    name = attrs["name"]
+    raw = base64.b64decode(attrs["profileContent"])
+    for target_dir in [
+        os.path.expanduser("~/Library/MobileDevice/Provisioning Profiles"),
+        os.path.expanduser("~/Library/Developer/Xcode/UserData/Provisioning Profiles"),
+    ]:
+        os.makedirs(target_dir, exist_ok=True)
+        with open(os.path.join(target_dir, f"{uuid}.mobileprovision"), "wb") as f:
+            f.write(raw)
+    has_comm = b"com.apple.developer.usernotifications.communication" in raw
+    out[bid] = {"uuid": uuid, "name": name, "hasCommunication": has_comm}
 
-if not chosen:
-    sys.stderr.write(f"ERROR: No ACTIVE {profile_type} provisioning profile found for {bundle_id}\n")
-    sys.exit(1)
-
-attrs = chosen["attributes"]
-uuid = attrs["uuid"]
-name = attrs["name"]
-raw = base64.b64decode(attrs["profileContent"])
-
-for target_dir in [
-    os.path.expanduser("~/Library/MobileDevice/Provisioning Profiles"),
-    os.path.expanduser("~/Library/Developer/Xcode/UserData/Provisioning Profiles"),
-]:
-    os.makedirs(target_dir, exist_ok=True)
-    with open(os.path.join(target_dir, f"{uuid}.mobileprovision"), "wb") as f:
-        f.write(raw)
-
-print(f"{uuid}\t{name}")
+print(json.dumps(out))
 PY
 )"
-  PROFILE_UUID="$(printf '%s' "$PROFILE_META" | cut -f1)"
-  PROFILE_NAME="$(printf '%s' "$PROFILE_META" | cut -f2)"
-  echo "==> Installed provisioning profile: ${PROFILE_NAME} (${PROFILE_UUID})"
+
+  MAIN_PROFILE_UUID="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d[sys.argv[2]]["uuid"])' "$PROFILES_JSON" "$BUNDLE_ID")"
+  MAIN_PROFILE_NAME="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d[sys.argv[2]]["name"])' "$PROFILES_JSON" "$BUNDLE_ID")"
+  MAIN_HAS_COMM="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print("1" if d[sys.argv[2]]["hasCommunication"] else "0")' "$PROFILES_JSON" "$BUNDLE_ID")"
+
+  NSE_PROFILE_UUID="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d[sys.argv[2]]["uuid"])' "$PROFILES_JSON" "$NSE_BUNDLE_ID")"
+  NSE_PROFILE_NAME="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d[sys.argv[2]]["name"])' "$PROFILES_JSON" "$NSE_BUNDLE_ID")"
+
+  WIDGET_PROFILE_UUID="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d[sys.argv[2]]["uuid"])' "$PROFILES_JSON" "$WIDGET_BUNDLE_ID")"
+  WIDGET_PROFILE_NAME="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d[sys.argv[2]]["name"])' "$PROFILES_JSON" "$WIDGET_BUNDLE_ID")"
+
+  echo "==> Installed profiles:"
+  echo "    Main:   ${MAIN_PROFILE_NAME} (${MAIN_PROFILE_UUID}) commNotifications=${MAIN_HAS_COMM}"
+  echo "    NSE:    ${NSE_PROFILE_NAME} (${NSE_PROFILE_UUID})"
+  echo "    Widget: ${WIDGET_PROFILE_NAME} (${WIDGET_PROFILE_UUID})"
+
+  # Synchronize Communication Notifications entitlement & NSE flag dynamically with the active App Store profile
+  python3 - "$IOS_DIR/WADeskSCRM/Resources/WADeskSCRM-Release.entitlements" "$IOS_DIR/WADeskNotificationService/Info.plist" "$MAIN_HAS_COMM" <<'PY'
+import plistlib, sys
+ent_path, nse_plist_path, has_comm_flag = sys.argv[1:4]
+enabled = (has_comm_flag == "1")
+with open(ent_path, "rb") as f:
+    ent = plistlib.load(f)
+if enabled:
+    ent["com.apple.developer.usernotifications.communication"] = True
+else:
+    ent.pop("com.apple.developer.usernotifications.communication", None)
+with open(ent_path, "wb") as f:
+    plistlib.dump(ent, f)
+with open(nse_plist_path, "rb") as f:
+    nse = plistlib.load(f)
+nse["WADeskCommunicationNotificationsEnabled"] = enabled
+with open(nse_plist_path, "wb") as f:
+    plistlib.dump(nse, f)
+print(f"Synced Communication Notifications entitlement={enabled}")
+PY
 
   ARCHIVE_PATH="$BUILD_DIR/WADeskSCRM.xcarchive"
   EXPORT_PATH="$BUILD_DIR/export"
@@ -249,7 +287,11 @@ PY
   <key>provisioningProfiles</key>
   <dict>
     <key>${BUNDLE_ID}</key>
-    <string>${PROFILE_NAME}</string>
+    <string>${MAIN_PROFILE_NAME}</string>
+    <key>${NSE_BUNDLE_ID}</key>
+    <string>${NSE_PROFILE_NAME}</string>
+    <key>${WIDGET_BUNDLE_ID}</key>
+    <string>${WIDGET_PROFILE_NAME}</string>
   </dict>
   <key>teamID</key>
   <string>${TEAM_ID}</string>
@@ -274,7 +316,9 @@ EOF
     CURRENT_PROJECT_VERSION="$BUILD_NUM" \
     CODE_SIGN_STYLE=Manual \
     CODE_SIGN_IDENTITY="Apple Distribution" \
-    PROVISIONING_PROFILE_SPECIFIER="$PROFILE_UUID" \
+    MAIN_PROFILE_SPECIFIER="$MAIN_PROFILE_UUID" \
+    NSE_PROFILE_SPECIFIER="$NSE_PROFILE_UUID" \
+    WIDGET_PROFILE_SPECIFIER="$WIDGET_PROFILE_UUID" \
     DEVELOPMENT_TEAM="$TEAM_ID" \
     OTHER_CODE_SIGN_FLAGS="--keychain $CI_KEYCHAIN"
 

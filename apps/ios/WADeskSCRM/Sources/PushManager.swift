@@ -60,7 +60,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
         let link = PushPayloadParser.parseDeepLink(from: notification.request.content.userInfo)
-        let deliverOnMain = {
+        let postForegroundEvent: @MainActor () -> Void = {
             if let link {
                 switch link {
                 case .emailThread, .systemNotifications:
@@ -79,12 +79,16 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                     )
                 }
             }
-            completionHandler([.banner, .sound, .badge])
         }
         if Thread.isMainThread {
-            deliverOnMain()
+            MainActor.assumeIsolated { postForegroundEvent() }
+            completionHandler([.banner, .sound, .badge])
         } else {
-            DispatchQueue.main.async(execute: deliverOnMain)
+            nonisolated(unsafe) let cb = completionHandler
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { postForegroundEvent() }
+                cb([.banner, .sound, .badge])
+            }
         }
     }
 
@@ -94,11 +98,9 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
         let link = PushPayloadParser.parseDeepLink(from: response.notification.request.content.userInfo)
-        let deliverOnMain = {
+        let postTapEvent: @MainActor () -> Void = {
             if let link {
-                MainActor.assumeIsolated {
-                    PushDeepLinkInbox.shared.enqueue(link)
-                }
+                PushDeepLinkInbox.shared.enqueue(link)
                 switch link {
                 case let .chat(chatId):
                     NotificationCenter.default.post(name: .waDeskDidOpenChatFromPush, object: nil, userInfo: ["chatId": chatId])
@@ -114,12 +116,16 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                     )
                 }
             }
-            completionHandler()
         }
         if Thread.isMainThread {
-            deliverOnMain()
+            MainActor.assumeIsolated { postTapEvent() }
+            completionHandler()
         } else {
-            DispatchQueue.main.async(execute: deliverOnMain)
+            nonisolated(unsafe) let cb = completionHandler
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { postTapEvent() }
+                cb()
+            }
         }
     }
 }

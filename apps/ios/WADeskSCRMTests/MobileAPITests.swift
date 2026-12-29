@@ -1828,4 +1828,46 @@ final class MobileAPITests: XCTestCase {
         XCTAssertEqual(ord.checkoutUrl, "https://www.dalhoben.com/checkout?restore=abc")
         XCTAssertEqual(ord.items.first?.priceEstimated, true)
     }
+
+    @MainActor
+    func testSalesTickerLiveActivitySummaryAndDeepLinkURL() throws {
+        let json = """
+        {
+          "ok": true,
+          "dayKey": "2026-12-29",
+          "todayOrderCount": 3,
+          "todayRevenue": "1284.70",
+          "currency": "USD",
+          "updatedAtEpoch": 1798531200,
+          "latest": {
+            "customerId": "cust_533",
+            "customerName": "Karen Torres Colon",
+            "orderNo": "PR20261229515",
+            "amount": "347.90",
+            "storeDomain": "dalhoben.com",
+            "tierBadge": "新晋 S 级",
+            "paidAt": "2026-12-29T07:05:09.000Z"
+          }
+        }
+        """
+        let summary = try JSONDecoder().decode(TodaySalesSummaryResponse.self, from: Data(json.utf8))
+        XCTAssertEqual(summary.dayKey, "2026-12-29")
+        XCTAssertEqual(summary.todayOrderCount, 3)
+        XCTAssertEqual(summary.todayRevenue, "1284.70")
+        let cs = summary.toContentState()
+        XCTAssertEqual(cs.latestCustomerName, "Karen Torres Colon")
+        XCTAssertEqual(cs.latestOrderNo, "PR20261229515")
+        XCTAssertEqual(cs.latestStoreDomain, "dalhoben.com")
+        XCTAssertEqual(SalesTickerAttributes.formatCurrency(cs.todayRevenue), "$1,284.70")
+        XCTAssertEqual(SalesTickerAttributes.compactCurrency("12800.00"), "$12.8k")
+
+        let state = AppState(
+            api: MobileAPIClient(),
+            keychain: KeychainStore(service: "com.lunhuiyan.wadesk.test.url.\(UUID().uuidString)"),
+            snapshotCache: nil
+        )
+        state.handleDeepLinkURL(URL(string: "wadesk://notifications")!)
+        XCTAssertEqual(state.selectedTab, 4)
+        XCTAssertTrue(state.pendingOpenNotificationsCenter)
+    }
 }

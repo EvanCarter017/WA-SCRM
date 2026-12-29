@@ -1066,3 +1066,163 @@ test('All-day 24/7 force update publish broadcasts APNs app_update push (without
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Signed push avatar endpoint, Live Activity token registration, today sales summary & APNs liveactivity start/update dispatch', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-la-'));
+  const avatarVault = require('./crm-avatar-vault.cjs');
+  const { createCrmHubApi } = require('./crm-hub-api.cjs');
+  const { privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const pem = privateKey.export({ type: 'pkcs8', format: 'pem' });
+  fs.writeFileSync(path.join(dir, 'apns.env'), [
+    'APNS_KEY_ID=LA77777777',
+    'APNS_TEAM_ID=TEAMLA7777',
+    'APNS_BUNDLE_ID=com.lunhuiyan.wadesk',
+    'APNS_ENV=production',
+    `APNS_KEY_P8=${pem.replace(/\n/g, '\\n')}`,
+  ].join('\n'));
+
+  const apnsCalls = [];
+  const apns = createApnsService({
+    dir,
+    transport: {
+      async send(req) {
+        apnsCalls.push(req);
+        return { status: 200, reason: '' };
+      },
+      close() {},
+    },
+  });
+
+  const site = siteApi.create({ dir, siteId: 'mango' });
+  await site.auth.createUser({ username: 'mango', name: 'Mango', role: 'agent', site: 'mango', password: 'Password123', mustChange: false });
+  await site.auth.createUser({ username: 'yang', name: 'Yang', role: 'agent', site: 'yang', password: 'Password123', mustChange: false });
+  const crmHub = createCrmHubApi({ dir, site, apnsPush: apns, options: { enableTimers: false } });
+  crmHub.service.setUserBoundStoreIds('mango', ['s0010']);
+  crmHub.service.setUserBoundStoreIds('yang', ['s0007']);
+  const mobile = createMobileApi({ dir, siteId: 'mango', site, apnsPush: apns });
+
+  const server = http.createServer(async (req, res) => {
+    const pathname = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
+    if (mobile.isMobileRoute(pathname)) return mobile.handle(req, res, pathname);
+    if (pathname.startsWith('/api/crm/')) return crmHub.handle(req, res, pathname);
+    return site.handle(req, res, pathname);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+
+  try {
+    // 1. Seed a real valid PNG into durable avatar vault for phone +17876726684
+    const tinyPng = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+      0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+    ]);
+    const saved = avatarVault.saveAvatar(dir, { phone: '+17876726684' }, { bytes: tinyPng, source: 'openwa', expandCrm: false });
+    assert.ok(saved?.sha);
+
+    const signedToken = apns.signAvatarToken(saved.sha, 600);
+    const avOk = await httpReq(server, 'GET', `/api/mobile/push/avatar?t=${encodeURIComponent(signedToken)}`);
+    assert.equal(avOk.status, 200);
+    const avBad = await httpReq(server, 'GET', `/api/mobile/push/avatar?t=${saved.sha}.9999999999.deadbeefdeadbeefdeadbeef`);
+    assert.equal(avBad.status, 403);
+
+    // 2. Login mango and register device + Live Activity push_to_start token
+    const login = await httpReq(server, 'POST', '/api/mobile/auth/login', { body: { username: 'mango', password: 'Password123' } });
+    const authHeaders = { Authorization: `Bearer ${login.json.token}` };
+    await httpReq(server, 'POST', '/api/mobile/push/register', { headers: authHeaders, body: { deviceToken: 'a'.repeat(64), environment: 'production' } });
+    const laReg = await httpReq(server, 'POST', '/api/mobile/push/live-activity', {
+      headers: authHeaders,
+      body: { token: 'b'.repeat(64), tokenKind: 'push_to_start', environment: 'production' },
+    });
+    assert.equal(laReg.status, 200);
+    assert.equal(laReg.json.tokenKind, 'push_to_start');
+
+    // 3. Ingest a paid S-tier order on mango's store s0010 -> dispatches BOTH alert APNs (with avatarUrl!) AND Live Activity start push
+    const nowIso = new Date().toISOString();
+    crmHub.service.ingestOmsEvent({
+      eventId: 'evt_la_paid_1',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        storeId: 's0010',
+        storeDomain: 'dalhoben.com',
+        mediaBuyer: 'mangguo',
+        occurredAt: nowIso,
+        order: {
+          id: 's0010:la_ord_1',
+          recordKind: 'order',
+          orderNumber: 'PR20261229888',
+          orderStatus: 'paid',
+          amount: '347.90',
+          placedAt: nowIso,
+          paidAt: nowIso,
+          updatedAt: nowIso,
+          customerIdentity: { phone: '+17876726684', email: 'la@example.com', name: 'Karen Torres' },
+        },
+      },
+      nowIso,
+    });
+    await new Promise(r => setTimeout(r, 80));
+
+    const alertPush = apnsCalls.find(c => c.headers['apns-push-type'] === 'alert');
+    const laStartPush = apnsCalls.find(c => c.headers['apns-push-type'] === 'liveactivity');
+    assert.ok(alertPush, 'Standard CRM alert push sent');
+    assert.equal(alertPush.body.senderName, 'Karen Torres');
+    assert.ok(String(alertPush.body.avatarUrl || '').includes('/api/mobile/push/avatar?t='), 'Alert push includes signed avatarUrl');
+    assert.ok(laStartPush, 'Live Activity push-to-start sent');
+    assert.equal(laStartPush.headers['apns-topic'], 'com.lunhuiyan.wadesk.push-type.liveactivity');
+    assert.equal(laStartPush.body.aps.event, 'start');
+    assert.equal(laStartPush.body.aps['attributes-type'], 'SalesTickerAttributes');
+    assert.equal(laStartPush.body.aps['content-state'].todayOrderCount, 1);
+    assert.equal(laStartPush.body.aps['content-state'].todayRevenue, '347.90');
+    assert.equal(laStartPush.body.aps['content-state'].latestOrderNo, 'PR20261229888');
+
+    // 4. Register an active activity_update token -> next paid order sends event="update" in-place!
+    await httpReq(server, 'POST', '/api/mobile/push/live-activity', {
+      headers: authHeaders,
+      body: { token: 'c'.repeat(64), tokenKind: 'activity_update', activityId: 'act_1', environment: 'production' },
+    });
+    const t2 = new Date(Date.now() + 2000).toISOString();
+    crmHub.service.ingestOmsEvent({
+      eventId: 'evt_la_paid_2',
+      eventType: 'hq.order.upserted',
+      envelope: {
+        storeId: 's0010',
+        storeDomain: 'dalhoben.com',
+        mediaBuyer: 'mangguo',
+        occurredAt: t2,
+        order: {
+          id: 's0010:la_ord_2',
+          recordKind: 'order',
+          orderNumber: 'PR20261229889',
+          orderStatus: 'paid',
+          amount: '200.00',
+          placedAt: t2,
+          paidAt: t2,
+          updatedAt: t2,
+          customerIdentity: { phone: '+17876726684', email: 'la@example.com', name: 'Karen Torres' },
+        },
+      },
+      nowIso: t2,
+    });
+    await new Promise(r => setTimeout(r, 80));
+
+    const laUpdatePush = apnsCalls.find(c => c.headers['apns-push-type'] === 'liveactivity' && c.body.aps.event === 'update');
+    assert.ok(laUpdatePush, 'Live Activity update push sent');
+    assert.equal(laUpdatePush.path, `/3/device/${'c'.repeat(64)}`);
+    assert.equal(laUpdatePush.body.aps['content-state'].todayOrderCount, 2);
+    assert.equal(laUpdatePush.body.aps['content-state'].todayRevenue, '547.90');
+
+    // 5. GET /api/mobile/sales/today returns exact scoped summary for mango (2 orders, $547.90)
+    const todayRes = await httpReq(server, 'GET', '/api/mobile/sales/today', { headers: authHeaders });
+    assert.equal(todayRes.status, 200);
+    assert.equal(todayRes.json.todayOrderCount, 2);
+    assert.equal(todayRes.json.todayRevenue, '547.90');
+    assert.equal(todayRes.json.latest.orderNo, 'PR20261229889');
+  } finally {
+    try { crmHub.close(); } catch {}
+    try { mobile.close(); } catch {}
+    try { apns.close(); } catch {}
+    try { site.close?.(); } catch {}
+    server.closeAllConnections?.();
+    await new Promise(resolve => server.close(resolve));
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});

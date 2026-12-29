@@ -16,6 +16,9 @@ settings:
     CURRENT_PROJECT_VERSION: "1"
     IOS_BUNDLE_ID: com.lunhuiyan.wadesk
     APPLE_TEAM_ID: ""
+    MAIN_PROFILE_SPECIFIER: ""
+    NSE_PROFILE_SPECIFIER: ""
+    WIDGET_PROFILE_SPECIFIER: ""
     ENABLE_USER_SCRIPT_SANDBOXING: YES
 
 targets:
@@ -24,11 +27,17 @@ targets:
     platform: iOS
     sources:
       - path: WADeskSCRM/Sources
+      - path: Shared
       - path: WADeskSCRM/Resources
         excludes:
           - Info.plist
           - WADeskSCRM.entitlements
           - WADeskSCRM-Release.entitlements
+    dependencies:
+      - target: WADeskNotificationService
+        embed: true
+      - target: WADeskWidgets
+        embed: true
     settings:
       base:
         PRODUCT_NAME: WADeskSCRM
@@ -44,6 +53,52 @@ targets:
       configs:
         Release:
           CODE_SIGN_ENTITLEMENTS: WADeskSCRM/Resources/WADeskSCRM-Release.entitlements
+          PROVISIONING_PROFILE_SPECIFIER: $(MAIN_PROFILE_SPECIFIER)
+
+  WADeskNotificationService:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: WADeskNotificationService
+        excludes:
+          - Info.plist
+    settings:
+      base:
+        PRODUCT_NAME: WADeskNotificationService
+        PRODUCT_BUNDLE_IDENTIFIER: $(IOS_BUNDLE_ID).NotificationService
+        DEVELOPMENT_TEAM: $(APPLE_TEAM_ID)
+        TARGETED_DEVICE_FAMILY: "1"
+        INFOPLIST_FILE: WADeskNotificationService/Info.plist
+        CODE_SIGN_STYLE: Automatic
+        GENERATE_INFOPLIST_FILE: NO
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+      configs:
+        Release:
+          PROVISIONING_PROFILE_SPECIFIER: $(NSE_PROFILE_SPECIFIER)
+
+  WADeskWidgets:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: WADeskWidgets
+        excludes:
+          - Info.plist
+      - path: Shared
+    settings:
+      base:
+        PRODUCT_NAME: WADeskWidgets
+        PRODUCT_BUNDLE_IDENTIFIER: $(IOS_BUNDLE_ID).Widgets
+        DEVELOPMENT_TEAM: $(APPLE_TEAM_ID)
+        TARGETED_DEVICE_FAMILY: "1"
+        INFOPLIST_FILE: WADeskWidgets/Info.plist
+        CODE_SIGN_STYLE: Automatic
+        GENERATE_INFOPLIST_FILE: NO
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+      configs:
+        Release:
+          PROVISIONING_PROFILE_SPECIFIER: $(WIDGET_PROFILE_SPECIFIER)
 
   WADeskSCRMTests:
     type: bundle.unit-test

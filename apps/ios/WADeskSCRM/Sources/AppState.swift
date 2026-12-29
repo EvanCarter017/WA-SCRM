@@ -34,6 +34,8 @@ final class AppState {
     private let keychain: KeychainStore
     private let snapshotCache: WorkspaceSnapshotCache?
     let mockStore = MockWorkspaceStore()
+    let liveActivityManager = LiveActivityManager()
+    var todaySalesSummary: TodaySalesSummaryResponse?
 
     var session: StoredSession?
     var directChats: [ChatSummary] = []
@@ -174,6 +176,7 @@ final class AppState {
                 await self?.refreshNotifications(status: "pending", silent: true)
                 await self?.refreshEmailThreads(silent: true)
                 await self?.refreshCRMTodos(status: "active", silent: true)
+                await self?.refreshTodaySalesLiveActivity(forceStart: false)
             }
         }
         NotificationCenter.default.addObserver(forName: .waDeskDidReceiveForegroundChatPush, object: nil, queue: .main) { [weak self] note in
@@ -347,6 +350,8 @@ final class AppState {
                 guard let self else { return }
                 await self.hydrateStageTwoDeferredWorkspace()
                 await self.requestPushPermissionAndRegister()
+                self.liveActivityManager.startObservingTokens(api: self.api)
+                await self.refreshTodaySalesLiveActivity(forceStart: false)
             }
             return
         }
@@ -762,6 +767,9 @@ final class AppState {
 
     func logout() async {
         stopLiveSSE()
+        liveActivityManager.stopObserving()
+        await liveActivityManager.endAll()
+        todaySalesSummary = nil
         deferredWarmupTask?.cancel()
         deferredWarmupTask = nil
         prewarmMessagesTask?.cancel()
@@ -1259,8 +1267,49 @@ final class AppState {
         async let notifsTask: Void = refreshNotifications(status: "pending", silent: true)
         async let emailsTask: Void = refreshEmailThreads(silent: true, timeout: 15)
         async let todosTask: Void = refreshCRMTodos(status: "active", silent: true)
-        _ = await (chatsTask, notifsTask, emailsTask, todosTask)
+        async let salesTask: Void = refreshTodaySalesLiveActivity(forceStart: false)
+        _ = await (chatsTask, notifsTask, emailsTask, todosTask, salesTask)
         syncAppIconBadge()
+    }
+
+    @discardableResult
+    func refreshTodaySalesLiveActivity(forceStart: Bool = false) async -> Bool {
+        guard let session else { return false }
+        liveActivityManager.startObservingTokens(api: api)
+        do {
+            let summary = try await api.fetchTodaySalesSummary(tzOffsetMinutes: 480)
+            todaySalesSummary = summary
+            let siteLabel = session.role == "admin" || session.role == "supervisor" ? "全站汇总" : session.site
+            return await liveActivityManager.sync(summary: summary, siteLabel: siteLabel, forceStart: forceStart)
+        } catch {
+            return false
+        }
+    }
+
+    func dismissSalesLiveActivity() async {
+        await liveActivityManager.endAll()
+        showToast("已关闭锁屏成交实时卡片")
+    }
+
+    func handleDeepLinkURL(_ url: URL) {
+        guard url.scheme?.lowercased() == "wadesk" else { return }
+        let host = (url.host ?? "").lowercased()
+        switch host {
+        case "notifications", "sales":
+            openSystemNotificationsFromPush()
+        case "chat":
+            let cid = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if !cid.isEmpty {
+                openChatFromPush(cid)
+            }
+        case "email":
+            let tid = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if !tid.isEmpty {
+                openEmailThreadFromNotification(tid)
+            }
+        default:
+            break
+        }
     }
 
     func handleForegroundChatPush(chatId: String) async {

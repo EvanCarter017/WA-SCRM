@@ -10,6 +10,7 @@ const path = require('node:path');
 const { openCrmDb, runCrmHotBackup, ensureDailyHotBackup } = require('./crm-hub-db.cjs');
 const { createCrmHubService } = require('./crm-hub-service.cjs');
 const { createCrmWsHub } = require('./crm-hub-ws.cjs');
+const { getAgentTodaySalesSummaryFromDir } = require('./crm-hub-sync-bridge.cjs');
 const { verifyHmacRequest } = require('./crm-hub-shared.cjs');
 const crmEmail = require('./crm-email.cjs');
 const aiRelay = require('./ai-relay.cjs');
@@ -230,14 +231,100 @@ function createCrmHubApi({ dir, site, apnsPush = null, options = {} }) {
           notificationId: String(n.id || ''),
           kind,
           customerId: String(n.customerId || customerId),
+          customerPhone: String(n.customerPhone || n.payload?.customerPhone || ''),
+          senderName: String(n.customerName || n.payload?.customerName || title),
           threadId,
           storeId: String(n.storeId || ''),
         },
       });
     }
 
-    if (!deliveries.length) return { attempted: 0, sent: 0 };
-    return await apnsPush.notifyCrmDevices(deliveries);
+    let alertResult = { attempted: 0, sent: 0 };
+    if (deliveries.length) {
+      alertResult = await apnsPush.notifyCrmDevices(deliveries);
+    }
+
+    // Live Activity daily sales tall-card push for deduplicated paid S-tier orders
+    const eventKind = String(payload?.notification?.payload?.eventKind || '');
+    if (
+      eventKind === 'paid' &&
+      typeof apnsPush.listAllLiveActivities === 'function' &&
+      typeof apnsPush.notifySalesLiveActivity === 'function'
+    ) {
+      try {
+        const laTokens = apnsPush.listAllLiveActivities();
+        if (laTokens.length > 0) {
+          const eightHoursAgoMs = Date.now() - 8 * 3600 * 1000;
+          const tokensByUserKey = new Map();
+          for (const t of laTokens) {
+            const k = `${Number(t.user_id) || 0}:${String(t.username || '').toLowerCase()}`;
+            if (!tokensByUserKey.has(k)) tokensByUserKey.set(k, []);
+            tokensByUserKey.get(k).push(t);
+          }
+          const laDeliveries = [];
+          for (const [, userTokens] of tokensByUserKey.entries()) {
+            const sample = userTokens[0];
+            const uname = String(sample.username || '').trim().toLowerCase();
+            const usite = String(sample.site || '').trim().toLowerCase();
+            const authUser = usersById.get(Number(sample.user_id)) || usersByName.get(uname) || {
+              id: Number(sample.user_id) || 0,
+              username: uname,
+              site: usite,
+              role: usite === 'master' ? 'admin' : 'agent',
+              disabled: false,
+            };
+            if (!authUser || authUser.disabled || authUser.role === 'tech') continue;
+            const isSup = authUser.role === 'admin' || authUser.role === 'supervisor';
+            if (!isSup && customerId && !service.canUserAccessCustomer(authUser, customerId)) continue;
+            const effName = String(authUser.username || uname).trim().toLowerCase();
+            const effSite = String(authUser.site || usite).trim().toLowerCase();
+            const allowed = isSup || (targetSet.size > 0 && (targetSet.has(effName) || (effSite && targetSet.has(effSite))));
+            if (!allowed) continue;
+
+            const summary = getAgentTodaySalesSummaryFromDir({ dir, user: authUser });
+            if (!summary || summary.todayOrderCount <= 0 || !summary.latest) continue;
+            const contentState = {
+              todayRevenue: summary.todayRevenue,
+              todayOrderCount: summary.todayOrderCount,
+              latestCustomerName: summary.latest.customerName,
+              latestOrderNo: summary.latest.orderNo,
+              latestAmount: summary.latest.amount,
+              latestStoreDomain: summary.latest.storeDomain,
+              latestTierBadge: summary.latest.tierBadge,
+              updatedAtEpoch: summary.updatedAtEpoch,
+            };
+            const activeUpdates = userTokens.filter(t => t.token_kind === 'activity_update' && Number(t.updated_at || 0) >= eightHoursAgoMs);
+            if (activeUpdates.length > 0) {
+              for (const rec of activeUpdates) {
+                laDeliveries.push({ tokenRecord: rec, event: 'update', contentState, dayKey: summary.dayKey });
+              }
+            } else {
+              const startTokens = userTokens.filter(t => t.token_kind === 'push_to_start');
+              for (const rec of startTokens) {
+                laDeliveries.push({
+                  tokenRecord: rec,
+                  event: 'start',
+                  dayKey: summary.dayKey,
+                  attributes: { siteLabel: isSup ? '全站汇总' : (effSite || effName), dayKey: summary.dayKey },
+                  contentState,
+                  alert: {
+                    title: `今日成交 $${summary.todayRevenue}（${summary.todayOrderCount} 单）`,
+                    body: `${summary.latest.customerName} · +$${summary.latest.amount} (${summary.latest.storeDomain})`,
+                  },
+                });
+              }
+            }
+          }
+          if (laDeliveries.length > 0) {
+            await apnsPush.notifySalesLiveActivity(laDeliveries);
+          }
+        }
+      } catch (err) {
+        console.error(`apns liveactivity dispatch error error=${err?.code || err?.message || 'unknown'}`);
+      }
+    }
+
+    return alertResult;
   }
 
   // Background schedulers (cooldown promotion + 10m OMS catch-up + resilient daily hot backup)

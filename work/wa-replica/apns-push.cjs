@@ -7,8 +7,12 @@ const crypto = require('node:crypto');
 const http2 = require('node:http2');
 const { DatabaseSync } = require('node:sqlite');
 const { parseEnv } = require('./ai-relay.cjs');
+const avatarVault = require('./crm-avatar-vault.cjs');
 
 const DEVICE_TOKEN_RE = /^[a-f0-9]{64,256}$/i;
+const LIVE_ACTIVITY_KINDS = new Set(['push_to_start', 'activity_update']);
+const AVATAR_SHA_RE = /^[a-f0-9]{64}$/;
+const DEFAULT_PUBLIC_ORIGIN = 'https://scrm.lunhuiyan.com';
 const BUNDLE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$/;
 const SITE_ID_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const PLATFORMS = new Set(['ios', 'android']);
@@ -97,6 +101,20 @@ function openDeviceRegistry(file, { now = () => Date.now() } = {}) {
     );
     CREATE INDEX IF NOT EXISTS idx_push_devices_site ON push_devices(site);
     CREATE INDEX IF NOT EXISTS idx_push_devices_user ON push_devices(user_id);
+
+    CREATE TABLE IF NOT EXISTS push_live_activities (
+      token TEXT PRIMARY KEY,
+      token_kind TEXT NOT NULL CHECK (token_kind IN ('push_to_start', 'activity_update')),
+      activity_id TEXT NOT NULL DEFAULT '',
+      user_id INTEGER NOT NULL,
+      username TEXT NOT NULL,
+      site TEXT NOT NULL,
+      environment TEXT NOT NULL DEFAULT 'production',
+      bundle_id TEXT NOT NULL DEFAULT '',
+      updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_push_la_user ON push_live_activities(user_id, token_kind);
+    CREATE INDEX IF NOT EXISTS idx_push_la_site ON push_live_activities(site, token_kind);
   `);
   const walTimer = setInterval(() => { try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {} }, 6 * 60 * 60 * 1000);
   walTimer.unref();
@@ -166,6 +184,66 @@ function openDeviceRegistry(file, { now = () => Date.now() } = {}) {
     return db.prepare('SELECT platform, environment, device_name AS deviceName, app_version AS appVersion, muted_groups AS mutedGroups, updated_at AS updatedAt FROM push_devices WHERE user_id = ? ORDER BY updated_at DESC').all(Number(userId));
   }
 
+  function registerLiveActivity({ token, tokenKind = 'push_to_start', activityId = '', userId, username, site, environment = 'production', bundleId = '' }) {
+    const cleanToken = String(token || '').trim().toLowerCase();
+    if (!DEVICE_TOKEN_RE.test(cleanToken)) throw problem('invalid-device-token');
+    const kind = LIVE_ACTIVITY_KINDS.has(String(tokenKind || '').toLowerCase()) ? String(tokenKind).toLowerCase() : 'push_to_start';
+    const uid = Number(userId);
+    if (!Number.isInteger(uid) || uid <= 0) throw problem('invalid-request');
+    const uname = String(username || '').trim().toLowerCase().slice(0, 64);
+    const siteName = String(site || '').trim().toLowerCase();
+    if (!uname || !SITE_ID_RE.test(siteName)) throw problem('invalid-request');
+    const env = ENVIRONMENTS.has(String(environment || '').toLowerCase()) ? String(environment).toLowerCase() : 'production';
+    const bid = bundleId ? String(bundleId).trim() : '';
+    if (bid && !BUNDLE_ID_RE.test(bid)) throw problem('invalid-request');
+    const cleanActId = cleanText(activityId, 120);
+    const t = now();
+    db.prepare(`
+      INSERT INTO push_live_activities (token, token_kind, activity_id, user_id, username, site, environment, bundle_id, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(token) DO UPDATE SET
+        token_kind = excluded.token_kind,
+        activity_id = excluded.activity_id,
+        user_id = excluded.user_id,
+        username = excluded.username,
+        site = excluded.site,
+        environment = excluded.environment,
+        bundle_id = excluded.bundle_id,
+        updated_at = excluded.updated_at
+    `).run(cleanToken, kind, cleanActId, uid, uname, siteName, env, bid, t);
+    // Keep at most 6 tokens per (user_id, token_kind)
+    const extra = db.prepare('SELECT token FROM push_live_activities WHERE user_id = ? AND token_kind = ? ORDER BY updated_at DESC LIMIT -1 OFFSET 6').all(uid, kind);
+    for (const row of extra) db.prepare('DELETE FROM push_live_activities WHERE token = ?').run(row.token);
+    return { ok: true, tokenKind: kind, activityId: cleanActId, environment: env, updatedAt: t };
+  }
+
+  function unregisterLiveActivity({ token = '', activityId = '', userId = null }) {
+    const cleanToken = String(token || '').trim().toLowerCase();
+    const cleanActId = cleanText(activityId, 120);
+    let changes = 0;
+    if (cleanToken && DEVICE_TOKEN_RE.test(cleanToken)) {
+      changes += Number((userId !== null
+        ? db.prepare('DELETE FROM push_live_activities WHERE token = ? AND user_id = ?').run(cleanToken, Number(userId))
+        : db.prepare('DELETE FROM push_live_activities WHERE token = ?').run(cleanToken)).changes || 0);
+    }
+    if (cleanActId) {
+      changes += Number((userId !== null
+        ? db.prepare('DELETE FROM push_live_activities WHERE activity_id = ? AND user_id = ?').run(cleanActId, Number(userId))
+        : db.prepare('DELETE FROM push_live_activities WHERE activity_id = ?').run(cleanActId)).changes || 0);
+    }
+    return { ok: true, removed: changes > 0 };
+  }
+
+  function removeStaleLiveActivity(token) {
+    const cleanToken = String(token || '').trim().toLowerCase();
+    if (!cleanToken) return false;
+    return Number(db.prepare('DELETE FROM push_live_activities WHERE token = ?').run(cleanToken).changes || 0) > 0;
+  }
+
+  function listAllLiveActivities() {
+    return db.prepare('SELECT * FROM push_live_activities ORDER BY updated_at DESC').all();
+  }
+
   return {
     register,
     unregister,
@@ -173,6 +251,10 @@ function openDeviceRegistry(file, { now = () => Date.now() } = {}) {
     listForSite,
     listAllIos,
     listForUser,
+    registerLiveActivity,
+    unregisterLiveActivity,
+    removeStaleLiveActivity,
+    listAllLiveActivities,
     close: () => { clearInterval(walTimer); try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {} db.close(); },
   };
 }
@@ -309,7 +391,51 @@ function createApnsService({ dir, envFile = '', now = () => Date.now(), transpor
     }
   }
 
-  async function notifyIncomingMessage({ siteId, account = '', chatId = '', customerId = '', messageId = '', title = '', subtitle = '', body = '', badge = 1, isGroup = false }) {
+  function getAvatarHmacKey() {
+    const cfg = getConfig();
+    const material = String(
+      process.env.WA_SCRM_MOBILE_AVATAR_SECRET ||
+      process.env.WA_SCRM_MOBILE_PUBLISH_SECRET ||
+      cfg.privateKeyPem ||
+      'wadesk-local-avatar-hmac'
+    );
+    return crypto.createHash('sha256').update(`wadesk-apns-avatar-v1:${material}`).digest();
+  }
+
+  function signAvatarToken(sha, ttlSec = 900) {
+    const cleanSha = String(sha || '').trim().toLowerCase();
+    if (!AVATAR_SHA_RE.test(cleanSha)) return '';
+    const expSec = Math.floor(now() / 1000) + Math.max(60, Math.min(3600, Math.trunc(Number(ttlSec) || 900)));
+    const mac = crypto.createHmac('sha256', getAvatarHmacKey()).update(`${cleanSha}.${expSec}`).digest('hex').slice(0, 24);
+    return `${cleanSha}.${expSec}.${mac}`;
+  }
+
+  function verifyAvatarToken(token) {
+    const parts = String(token || '').trim().split('.');
+    if (parts.length !== 3) return null;
+    const [sha, expStr, mac] = parts;
+    if (!AVATAR_SHA_RE.test(sha) || !/^\d{9,12}$/.test(expStr) || !/^[a-f0-9]{24}$/.test(mac)) return null;
+    const expSec = Number(expStr);
+    if (!Number.isFinite(expSec) || expSec < Math.floor(now() / 1000)) return null;
+    const expected = crypto.createHmac('sha256', getAvatarHmacKey()).update(`${sha}.${expStr}`).digest('hex').slice(0, 24);
+    if (!crypto.timingSafeEqual(Buffer.from(mac, 'utf8'), Buffer.from(expected, 'utf8'))) return null;
+    return { sha, expSec };
+  }
+
+  function buildSignedAvatarUrl({ customerId = '', phone = '', chatId = '', publicOrigin = '' } = {}) {
+    try {
+      const hit = avatarVault.lookupAvatar(dir, { customerId, phone, chat: chatId });
+      if (!hit?.sha) return '';
+      const tok = signAvatarToken(hit.sha, 900);
+      if (!tok) return '';
+      const base = String(publicOrigin || process.env.WA_SCRM_PUBLIC_URL || DEFAULT_PUBLIC_ORIGIN).replace(/\/+$/, '');
+      return `${base}/api/mobile/push/avatar?t=${encodeURIComponent(tok)}`;
+    } catch {
+      return '';
+    }
+  }
+
+  async function notifyIncomingMessage({ siteId, account = '', chatId = '', customerId = '', phone = '', messageId = '', title = '', subtitle = '', body = '', badge = 1, isGroup = false }) {
     const cfg = getConfig();
     if (!cfg.configured) return { attempted: 0, sent: 0, skipped: 'not-configured' };
     const devices = registry.listForSite(siteId).filter(d => d.platform === 'ios' && !(isGroup && d.muted_groups));
@@ -319,6 +445,7 @@ function createApnsService({ dir, envFile = '', now = () => Date.now(), transpor
     const safeBody = cleanText(body || '发来一条新消息', 180);
     const safeBadge = Math.max(1, Math.min(9999, Math.trunc(Number(badge) || 1)));
     const alert = safeSubtitle ? { title: safeTitle, subtitle: safeSubtitle, body: safeBody } : { title: safeTitle, body: safeBody };
+    const avatarUrl = buildSignedAvatarUrl({ customerId, phone, chatId });
     const payload = {
       aps: {
         alert,
@@ -331,6 +458,9 @@ function createApnsService({ dir, envFile = '', now = () => Date.now(), transpor
       account: String(account || ''),
       chatId: String(chatId || ''),
       customerId: String(customerId || ''),
+      senderName: safeTitle,
+      conversationId: String(chatId || customerId || siteId),
+      ...(avatarUrl ? { avatarUrl } : {}),
       messageId: String(messageId || ''),
       isGroup: Boolean(isGroup),
     };
@@ -356,6 +486,11 @@ function createApnsService({ dir, envFile = '', now = () => Date.now(), transpor
       const safeBody = cleanText(body || safeTitle, 180);
       const safeBadge = Math.max(1, Math.min(9999, Math.trunc(Number(badge) || 1)));
       const alert = safeSubtitle ? { title: safeTitle, subtitle: safeSubtitle, body: safeBody } : { title: safeTitle, body: safeBody };
+      const avatarUrl = String(customData.avatarUrl || '') || buildSignedAvatarUrl({
+        customerId: customData.customerId || '',
+        phone: customData.customerPhone || '',
+      });
+      const senderName = cleanText(customData.senderName || safeTitle, 80);
       const payload = {
         aps: {
           alert,
@@ -368,6 +503,9 @@ function createApnsService({ dir, envFile = '', now = () => Date.now(), transpor
         notificationId: String(customData.notificationId || ''),
         kind: String(customData.kind || ''),
         customerId: String(customData.customerId || ''),
+        senderName,
+        conversationId: String(customData.customerId || threadId || customData.kind || 'crm_notifications'),
+        ...(avatarUrl ? { avatarUrl } : {}),
         threadId: String(customData.threadId || ''),
         storeId: String(customData.storeId || ''),
         site: String(device.site || ''),
@@ -377,6 +515,70 @@ function createApnsService({ dir, envFile = '', now = () => Date.now(), transpor
     const sent = results.filter(r => r.sent).length;
     const sampleKind = String(list[0]?.customData?.kind || 'crm');
     if (sent > 0) console.log(`apns crm push ok kind=${sampleKind} devices=${list.length} sent=${sent}`);
+    return { attempted: list.length, sent, results };
+  }
+
+  /**
+   * Dispatches iOS Live Activity (ActivityKit) pushes (`event: "start"` via push-to-start token or
+   * `event: "update"` via per-activity push token) to keep the Lock Screen / Dynamic Island daily sales tall card live.
+   */
+  async function notifySalesLiveActivity(deliveries = []) {
+    const cfg = getConfig();
+    if (!cfg.configured) return { attempted: 0, sent: 0, skipped: 'not-configured' };
+    const list = Array.isArray(deliveries) ? deliveries.filter(x => x && x.tokenRecord && x.contentState) : [];
+    if (!list.length) return { attempted: 0, sent: 0, skipped: 'no-tokens' };
+    const nowSec = Math.floor(now() / 1000);
+    const jwt = getJwt(cfg);
+
+    const results = await Promise.all(list.map(async (item) => {
+      const rec = item.tokenRecord;
+      const event = item.event === 'start' ? 'start' : (item.event === 'end' ? 'end' : 'update');
+      const env = ENVIRONMENTS.has(rec.environment) ? rec.environment : cfg.defaultEnv;
+      const origin = APNS_HOSTS[env] || APNS_HOSTS.production;
+      const baseBundle = rec.bundle_id || cfg.bundleId;
+      const topic = `${baseBundle}.push-type.liveactivity`;
+      const aps = {
+        timestamp: nowSec,
+        event,
+        'content-state': item.contentState,
+        'stale-date': nowSec + 8 * 3600,
+      };
+      if (event === 'start') {
+        aps['attributes-type'] = 'SalesTickerAttributes';
+        aps.attributes = item.attributes || { siteLabel: rec.site || 'SCRM', dayKey: String(item.dayKey || '') };
+      }
+      if (item.alert && typeof item.alert === 'object') {
+        aps.alert = item.alert;
+      }
+      const headers = {
+        authorization: `bearer ${jwt}`,
+        'apns-topic': topic,
+        'apns-push-type': 'liveactivity',
+        'apns-priority': '10',
+        'apns-expiration': String(nowSec + 3600),
+      };
+      try {
+        const res = await h2.send({
+          origin,
+          path: `/3/device/${rec.token}`,
+          headers,
+          body: { aps },
+        });
+        if (res.status === 200) return { sent: true, status: 200, event };
+        if (res.status === 410 || res.reason === 'Unregistered' || res.reason === 'BadDeviceToken') {
+          registry.removeStaleLiveActivity(rec.token);
+          console.log(`apns liveactivity token pruned site=${rec.site} kind=${rec.token_kind} status=${res.status}`);
+        } else {
+          console.error(`apns liveactivity failed site=${rec.site} event=${event} status=${res.status} reason=${res.reason || 'unknown'}`);
+        }
+        return { sent: false, status: res.status, reason: res.reason, event };
+      } catch (err) {
+        console.error(`apns liveactivity error site=${rec.site} error=${err?.code || err?.message || 'unknown'}`);
+        return { sent: false, error: err?.code || err?.message || 'unknown', event };
+      }
+    }));
+    const sent = results.filter(r => r.sent).length;
+    if (sent > 0) console.log(`apns liveactivity ok tokens=${list.length} sent=${sent}`);
     return { attempted: list.length, sent, results };
   }
 
@@ -423,8 +625,15 @@ function createApnsService({ dir, envFile = '', now = () => Date.now(), transpor
     listDevicesForSite: siteId => registry.listForSite(siteId),
     listAllIosDevices: () => registry.listAllIos(),
     listDevicesForUser: userId => registry.listForUser(userId),
+    registerLiveActivityToken: args => registry.registerLiveActivity(args),
+    unregisterLiveActivityToken: args => registry.unregisterLiveActivity(args),
+    listAllLiveActivities: () => registry.listAllLiveActivities(),
+    signAvatarToken,
+    verifyAvatarToken,
+    buildSignedAvatarUrl,
     notifyIncomingMessage,
     notifyCrmDevices,
+    notifySalesLiveActivity,
     notifyAppUpdate,
     close: () => {
       try { h2.close?.(); } catch {}

@@ -400,12 +400,20 @@ function archiveExistingSiteAvatars(dir) {
   return stats;
 }
 
+function readAvatarBlobBySha(dir, sha) {
+  if (!dir) return null;
+  const vDir = vaultDirOf(dir);
+  if (!fs.existsSync(vDir)) return null;
+  return readBlob(vDir, String(sha || '').trim().toLowerCase());
+}
+
 module.exports = {
   MAX_AVATAR_BYTES,
   detectImageMime,
   normalizeKeyList,
   saveAvatar,
   lookupAvatar,
+  readAvatarBlobBySha,
   clearManualAvatar,
   archiveExistingSiteAvatars,
 };

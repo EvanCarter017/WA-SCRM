@@ -1149,6 +1149,161 @@ function resolveWaChatPushProfile({ dir, siteId = '', chatId = '', phone = '' } 
   }
 }
 
+/**
+ * Computes strictly tenant-scoped today's paid order summary (default Asia/Shanghai UTC+8 business day)
+ * for iOS Lock Screen Live Activity (`SalesTickerAttributes`) and `GET /api/mobile/sales/today`.
+ * Works identically on master and every sub-site process (read-only against shared `<dir>/crm.db`).
+ */
+function getAgentTodaySalesSummaryFromDir({ dir, user = null, tzOffsetMinutes = 480, nowMs = Date.now() } = {}) {
+  const offsetMs = (Number.isFinite(Number(tzOffsetMinutes)) ? Number(tzOffsetMinutes) : 480) * 60 * 1000;
+  const shifted = new Date(nowMs + offsetMs);
+  const y = shifted.getUTCFullYear();
+  const m = String(shifted.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(shifted.getUTCDate()).padStart(2, '0');
+  const dayKey = `${y}-${m}-${d}`;
+  const dayStartUtcMs = Date.UTC(y, shifted.getUTCMonth(), shifted.getUTCDate(), 0, 0, 0) - offsetMs;
+  const dayStartIso = new Date(dayStartUtcMs).toISOString();
+
+  const empty = {
+    dayKey,
+    todayOrderCount: 0,
+    todayRevenue: '0.00',
+    currency: 'USD',
+    latest: null,
+    updatedAtEpoch: Math.floor(nowMs / 1000),
+  };
+
+  const dbPath = getCrmDbPath(dir);
+  if (!dbPath || !user || user.role === 'tech') return empty;
+
+  let db;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const isSup = user.role === 'admin' || user.role === 'supervisor';
+    const rawAgent = normalizeMediaBuyer(user.site || user.username || '').toLowerCase();
+    const agentCanon = rawAgent === 'mangguo' ? 'mango' : rawAgent;
+
+    let boundSet = null;
+    if (!isSup) {
+      boundSet = new Set();
+      const uname = String(user.username || '').trim().toLowerCase();
+      const usite = String(user.site || '').trim().toLowerCase();
+      const candidates = Array.from(new Set([uname, usite, agentCanon].filter(Boolean)));
+      if (candidates.length) {
+        const ph = candidates.map(() => '?').join(', ');
+        for (const r of db.prepare(`SELECT store_id FROM crm_user_store_bindings WHERE lower(username) IN (${ph})`).all(...candidates)) {
+          if (r?.store_id) boundSet.add(String(r.store_id));
+        }
+        for (const r of db.prepare(`SELECT store_id FROM crm_stores WHERE lower(assigned_site) IN (${ph}) OR lower(media_buyer) IN (${ph})`).all(...candidates, ...candidates)) {
+          if (r?.store_id) boundSet.add(String(r.store_id));
+        }
+      }
+    }
+
+    const rawOrders = db.prepare(`
+      SELECT o.oms_order_id, o.customer_id, o.store_id, o.store_domain, o.order_number,
+             o.order_status, o.order_relation_type, o.amount, o.refunded_amount, o.currency,
+             o.media_buyer, o.paid_at, o.placed_at, o.synced_at,
+             c.name AS customer_name, c.first_name, c.last_name, c.primary_phone, c.primary_email
+      FROM scrm_orders_mirror o
+      JOIN crm_customers c ON c.id = o.customer_id
+      WHERE o.record_kind = 'order'
+        AND o.order_status IN ('paid', 'partially_refunded')
+        AND COALESCE(o.order_relation_type, 'normal') != 'reship'
+        AND CAST(o.amount AS REAL) > 0
+        AND COALESCE(o.paid_at, o.placed_at, o.synced_at) >= ?
+      ORDER BY COALESCE(o.paid_at, o.placed_at, o.synced_at) DESC
+      LIMIT 300
+    `).all(dayStartIso);
+
+    const waClusterCache = new Map();
+    const hasAgentWaTouchpoint = (cid) => {
+      if (!agentCanon) return false;
+      if (waClusterCache.has(cid)) return waClusterCache.get(cid);
+      const hit = db.prepare(`
+        SELECT 1 FROM crm_wa_touchpoints
+        WHERE customer_id = ? AND lower(site_id) = ?
+        LIMIT 1
+      `).get(cid, agentCanon);
+      const ok = Boolean(hit);
+      waClusterCache.set(cid, ok);
+      return ok;
+    };
+
+    const visible = [];
+    for (const o of rawOrders) {
+      if (!isSup) {
+        const sid = String(o.store_id || '');
+        const inBound = boundSet && boundSet.has(sid);
+        const isManualOwn = (sid === 'chat_sale' || String(o.oms_order_id || '').startsWith('manual_'))
+          && normalizeMediaBuyer(o.media_buyer || '').toLowerCase() === agentCanon;
+        const inPublicWa = isPublicStandardStoreId(sid) && hasAgentWaTouchpoint(o.customer_id);
+        if (!inBound && !isManualOwn && !inPublicWa) continue;
+      }
+      visible.push(o);
+    }
+
+    if (!visible.length) return empty;
+
+    let totalRev = 0;
+    for (const o of visible) {
+      totalRev += Math.max(0, Number(o.amount || 0) - Number(o.refunded_amount || 0));
+    }
+
+    const latestRow = visible[0];
+    let latestName = '';
+    if (agentCanon) {
+      const aliasRow = db.prepare(`
+        SELECT alias_name FROM crm_customer_agent_profiles
+        WHERE customer_id = ? AND lower(agent_site) = ? AND trim(alias_name) != ''
+        ORDER BY updated_at DESC LIMIT 1
+      `).get(latestRow.customer_id, agentCanon);
+      const alias = String(aliasRow?.alias_name || '').trim();
+      if (alias && !isPushPlaceholderName(alias, latestRow.customer_id)) latestName = alias;
+    }
+    if (!latestName) {
+      const n = String(latestRow.customer_name || '').trim();
+      if (n && !isPushPlaceholderName(n, latestRow.customer_id)) {
+        latestName = n;
+      } else {
+        const full = [String(latestRow.first_name || '').trim(), String(latestRow.last_name || '').trim()].filter(Boolean).join(' ').trim();
+        latestName = full || String(latestRow.primary_phone || latestRow.primary_email || '客户');
+      }
+    }
+
+    const paidCountForCust = Number(db.prepare(`
+      SELECT COUNT(*) AS n FROM scrm_orders_mirror
+      WHERE customer_id = ? AND record_kind = 'order'
+        AND order_status IN ('paid', 'partially_refunded')
+        AND COALESCE(order_relation_type, 'normal') != 'reship'
+        AND CAST(amount AS REAL) > 0
+    `).get(latestRow.customer_id)?.n || 1);
+    const tierBadge = paidCountForCust > 1 ? '老客复购 · S' : '新晋 S 级';
+    const paidTs = Date.parse(latestRow.paid_at || latestRow.placed_at || latestRow.synced_at || '') || nowMs;
+
+    return {
+      dayKey,
+      todayOrderCount: visible.length,
+      todayRevenue: totalRev.toFixed(2),
+      currency: String(latestRow.currency || 'USD'),
+      latest: {
+        customerId: String(latestRow.customer_id || ''),
+        customerName: latestName,
+        orderNo: String(latestRow.order_number || latestRow.oms_order_id || ''),
+        amount: Number(latestRow.amount || 0).toFixed(2),
+        storeDomain: String(latestRow.store_domain || ''),
+        tierBadge,
+        paidAt: latestRow.paid_at || latestRow.placed_at || latestRow.synced_at || new Date(nowMs).toISOString(),
+      },
+      updatedAtEpoch: Math.floor(Math.max(paidTs, nowMs) / 1000),
+    };
+  } catch {
+    return empty;
+  } finally {
+    try { db?.close?.(); } catch {}
+  }
+}
+
 module.exports = {
   syncWaActivity,
   syncSiteCustomers,
@@ -1157,4 +1312,5 @@ module.exports = {
   extractWaStrongSignals,
   tryAutoStitchWaStrongSignals,
   resolveWaChatPushProfile,
+  getAgentTodaySalesSummaryFromDir,
 };

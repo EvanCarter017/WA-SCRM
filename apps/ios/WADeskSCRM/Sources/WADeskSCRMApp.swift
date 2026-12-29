@@ -13,6 +13,9 @@ struct WADeskSCRMApp: App {
                 .task {
                     await appState.bootstrap()
                 }
+                .onOpenURL { url in
+                    appState.handleDeepLinkURL(url)
+                }
                 .onChange(of: scenePhase) { _, phase in
                     appState.syncAppIconBadge()
                     if phase == .active {

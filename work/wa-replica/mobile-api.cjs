@@ -5,7 +5,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const piiGuard = require('./pii-guard.cjs');
-const { syncSiteCustomers } = require('./crm-hub-sync-bridge.cjs');
+const avatarVault = require('./crm-avatar-vault.cjs');
+const { syncSiteCustomers, getAgentTodaySalesSummaryFromDir } = require('./crm-hub-sync-bridge.cjs');
 const { present: presentWaEvent } = require('./openwa-link.cjs');
 
 const SEC_HEADERS = {
@@ -1301,6 +1302,26 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
     try {
       const url = new URL(req.url, 'http://localhost');
 
+      // 1b. HMAC-signed ephemeral avatar stream for iOS NotificationServiceExtension (zero session token in APNs)
+      if (pathname === '/api/mobile/push/avatar') {
+        if (req.method !== 'GET') return sendJson(res, 405, { error: 'method-not-allowed' });
+        if (!apnsPush || typeof apnsPush.verifyAvatarToken !== 'function') {
+          return sendJson(res, 503, { error: 'not-enabled' });
+        }
+        const tok = url.searchParams.get('t') || '';
+        const verified = apnsPush.verifyAvatarToken(tok);
+        if (!verified) return sendJson(res, 403, { error: 'invalid-or-expired-token' });
+        const blob = avatarVault.readAvatarBlobBySha(dir, verified.sha);
+        if (!blob) return sendJson(res, 404, { error: 'not-found' });
+        res.writeHead(200, {
+          'Content-Type': blob.mime,
+          'Content-Length': blob.bytes.length,
+          'Cache-Control': 'private, max-age=600',
+          ...SEC_HEADERS,
+        });
+        return res.end(blob.bytes);
+      }
+
       // 1. Public mobile app version & 11:00-13:00 windowed forced-upgrade check
       if (pathname === '/api/mobile/version') {
         if (req.method !== 'GET') return sendJson(res, 405, { error: 'method-not-allowed' });
@@ -1480,6 +1501,51 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
           return sendJson(res, 200, result);
         }
         return sendJson(res, 405, { error: 'method-not-allowed' });
+      }
+
+      // 3b. Live Activity (ActivityKit) Push-to-Start & Update Token Registration
+      if (pathname === '/api/mobile/push/live-activity') {
+        const user = requireAgent(req);
+        if (!apnsPush || typeof apnsPush.registerLiveActivityToken !== 'function') throw problem('not-enabled');
+        if (req.method === 'POST') {
+          const body = await readJson(req);
+          const result = apnsPush.registerLiveActivityToken({
+            token: body.token,
+            tokenKind: body.tokenKind || 'push_to_start',
+            activityId: body.activityId || '',
+            userId: user.id,
+            username: user.username,
+            site: siteId,
+            environment: body.environment || 'production',
+            bundleId: body.bundleId || '',
+          });
+          console.log(`mobile liveactivity registered user=${user.username} site=${siteId} kind=${result.tokenKind}`);
+          return sendJson(res, 200, result);
+        }
+        if (req.method === 'DELETE') {
+          const body = await readJson(req);
+          const result = apnsPush.unregisterLiveActivityToken({
+            token: body.token || url.searchParams.get('token') || '',
+            activityId: body.activityId || url.searchParams.get('activityId') || '',
+            userId: user.id,
+          });
+          return sendJson(res, 200, result);
+        }
+        return sendJson(res, 405, { error: 'method-not-allowed' });
+      }
+
+      // 3c. Today's tenant-scoped paid sales summary (hydrates iOS Live Activity tall card)
+      if (pathname === '/api/mobile/sales/today') {
+        if (req.method !== 'GET') return sendJson(res, 405, { error: 'method-not-allowed' });
+        const user = requireAgent(req);
+        const tz = Number(url.searchParams.get('tzOffsetMinutes') || 480);
+        const summary = getAgentTodaySalesSummaryFromDir({
+          dir,
+          user,
+          tzOffsetMinutes: Number.isFinite(tz) ? tz : 480,
+          nowMs: now(),
+        });
+        return sendJson(res, 200, { ok: true, ...summary });
       }
 
       // 4. Real-time SSE stream for foreground mobile clients

@@ -1635,6 +1635,49 @@ struct AccountsAndAISettingsView: View {
 
             Section {
                 HStack {
+                    Text("今日已成交")
+                    Spacer()
+                    if let s = appState.todaySalesSummary {
+                        Text("\(s.todayOrderCount) 单 · \(SalesTickerAttributes.formatCurrency(s.todayRevenue))")
+                            .font(.caption.weight(.bold).monospacedDigit())
+                            .foregroundStyle(WADeskTheme.waGreen)
+                    } else {
+                        Text("等待同步")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                HStack {
+                    Text("实时活动权限")
+                    Spacer()
+                    Text(appState.liveActivityManager.areActivitiesEnabled ? "已开启" : "未在系统设置允许")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(appState.liveActivityManager.areActivitiesEnabled ? WADeskTheme.waGreen : WADeskTheme.warningAmber)
+                }
+                Button {
+                    Task {
+                        let ok = await appState.refreshTodaySalesLiveActivity(forceStart: true)
+                        appState.showToast(ok ? "已开启/刷新锁屏成交实时卡片" : "请在系统设置中允许 WA Desk 使用实时活动")
+                    }
+                } label: {
+                    Label("开启 / 刷新锁屏成交实时高卡片", systemImage: "rectangle.stack.badge.play.fill")
+                        .foregroundStyle(WADeskTheme.primaryBlue)
+                }
+                if appState.liveActivityManager.hasActiveActivity {
+                    Button(role: .destructive) {
+                        Task { await appState.dismissSalesLiveActivity() }
+                    } label: {
+                        Label("关闭锁屏实时卡片", systemImage: "xmark.circle")
+                    }
+                }
+            } header: {
+                Text("今日成交锁屏实时卡片（Live Activity）")
+            } footer: {
+                Text("开启后将在锁屏与灵动岛常驻聚合今日累计成交额、单数与最新 S 级订单；每有新成交自动原地刷新，不再刷屏。系统单次活跃上限 8 小时，超期后新成交将自动续起。")
+            }
+
+            Section {
+                HStack {
                     Text("会话与消息缓存")
                     Spacer()
                     if loadingCacheUsage {

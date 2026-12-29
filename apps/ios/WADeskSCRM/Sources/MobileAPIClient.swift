@@ -198,6 +198,58 @@ public actor MobileAPIClient {
         )
     }
 
+    public func registerLiveActivityToken(
+        token: String,
+        tokenKind: String,
+        activityId: String = "",
+        environment: String
+    ) async throws {
+        struct Payload: Encodable {
+            let token: String
+            let tokenKind: String
+            let activityId: String
+            let environment: String
+            let bundleId: String
+        }
+        struct OkResp: Decodable { let ok: Bool }
+        let _: OkResp = try await request(
+            method: "POST",
+            path: "/api/mobile/push/live-activity",
+            body: Payload(
+                token: token,
+                tokenKind: tokenKind,
+                activityId: activityId,
+                environment: environment,
+                bundleId: Bundle.main.bundleIdentifier ?? "com.lunhuiyan.wadesk"
+            ),
+            authenticated: true
+        )
+    }
+
+    public func unregisterLiveActivityToken(token: String = "", activityId: String = "") async {
+        struct Payload: Encodable {
+            let token: String
+            let activityId: String
+        }
+        struct OkResp: Decodable { let ok: Bool }
+        let _: OkResp? = try? await request(
+            method: "DELETE",
+            path: "/api/mobile/push/live-activity",
+            body: Payload(token: token, activityId: activityId),
+            authenticated: true
+        )
+    }
+
+    public func fetchTodaySalesSummary(tzOffsetMinutes: Int = 480) async throws -> TodaySalesSummaryResponse {
+        try await request(
+            method: "GET",
+            path: "/api/mobile/sales/today",
+            query: [URLQueryItem(name: "tzOffsetMinutes", value: String(tzOffsetMinutes))],
+            authenticated: true,
+            timeout: 15
+        )
+    }
+
     // MARK: - Chats, Messages & SSE Stream
 
     public func fetchChats(tab: String = "all", query: String = "", limit: Int = 500, timeout: TimeInterval = 25) async throws -> ChatListResponse {

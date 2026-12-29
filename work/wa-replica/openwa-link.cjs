@@ -1469,6 +1469,7 @@ function create({ dir, siteId, site, apnsPush = null, now = () => Date.now(), sy
               account: row.id,
               chatId: msgChat,
               customerId: crmPushProfile.customerId || '',
+              phone: String(data.senderPhone || ''),
               messageId: String(data.id || ''),
               title,
               subtitle,
