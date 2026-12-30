@@ -2503,10 +2503,15 @@ function create({ dir, siteId = 'default', now, workspaces = null, pgBridge: inj
     'GET /api/auth/users': async req => {
       manager(req);
       const users = auth.listUsers();
+      const siteLinks = typeof auth.listSiteLinks === 'function' ? auth.listSiteLinks() : [];
       const siteSet = new Set();
       for (const u of users) {
         if (u.site && SITE_ID.test(u.site) && !RESERVED.includes(u.site) && u.site !== 'master') siteSet.add(u.site);
         for (const s of (u.extraSites || [])) if (SITE_ID.test(s) && !RESERVED.includes(s) && s !== 'master') siteSet.add(s);
+      }
+      for (const [sa, sb] of siteLinks) {
+        if (SITE_ID.test(sa) && !RESERVED.includes(sa) && sa !== 'master') siteSet.add(sa);
+        if (SITE_ID.test(sb) && !RESERVED.includes(sb) && sb !== 'master') siteSet.add(sb);
       }
       if (workspaces) {
         try {
@@ -2529,6 +2534,7 @@ function create({ dir, siteId = 'default', now, workspaces = null, pgBridge: inj
             disabled,
           })),
           availableSites: [...siteSet].sort(),
+          siteLinks,
         },
       };
     },
@@ -2567,9 +2573,21 @@ function create({ dir, siteId = 'default', now, workspaces = null, pgBridge: inj
         if (knownSites.size > 0 && !knownSites.has(slug)) throw problem('unknown-site');
         if (!validated.includes(slug)) validated.push(slug);
       }
+      const beforeUsers = auth.listUsers();
+      const beforeComp = new Set(userAllowedSites(target));
       const updated = auth.setUserSites(target.username, validated);
+      const afterComp = new Set(userAllowedSites(updated));
+      if (pgBridge?.invalidateGrantCache) {
+        const affectedSites = new Set([...beforeComp, ...afterComp]);
+        for (const u of beforeUsers) {
+          if (u.role === 'agent' && (u.username === updated.username || affectedSites.has(String(u.site || '').toLowerCase()))) {
+            pgBridge.invalidateGrantCache(u.username);
+          }
+        }
+      }
       overviewCache.clear();
       customersCache.clear();
+      const siteLinks = typeof auth.listSiteLinks === 'function' ? auth.listSiteLinks() : [];
       console.log(`site user sites updated by=${actor.username} user=${updated.username} primary=${updated.site || '-'} extra=${(updated.extraSites || []).join(',') || '-'}`);
       return {
         body: {
@@ -2580,6 +2598,7 @@ function create({ dir, siteId = 'default', now, workspaces = null, pgBridge: inj
             extraSites: updated.extraSites || [],
             sites: updated.sites || [],
           },
+          siteLinks,
         },
       };
     },

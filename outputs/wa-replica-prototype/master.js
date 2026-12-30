@@ -283,6 +283,7 @@
     state.failed = list.status !== 200;
     state.users = accounts.status === 200 ? rows(accounts.body.users) : [];
     state.availableSites = accounts.status === 200 && Array.isArray(accounts.body.availableSites) ? accounts.body.availableSites : [];
+    state.siteLinks = accounts.status === 200 && Array.isArray(accounts.body.siteLinks) ? accounts.body.siteLinks : [];
     state.provisioned = !state.failed && list.body.provisioned === true;
     if (sharedRes.status === 200 && sharedRes.body && typeof sharedRes.body === 'object') {
       state.shared = {
@@ -439,7 +440,7 @@
       })
     )];
     const multiSitePill = boundExtraSites.length
-      ? ` <span class="ms-slot-pill" title="App 端已逻辑合并子站：${esc([entry.siteId, ...boundExtraSites].join('、'))}（底层独立隔离）">+${boundExtraSites.length}子站</span>`
+      ? ` <span class="ms-slot-pill" style="display:inline-flex;align-items:center;white-space:nowrap;margin-left:4px;padding:1px 7px;border-radius:999px;font-size:11px;font-weight:600;background:#ecfdf5;color:#047857;border:1px solid #a7f3d0;" title="子站双向互通组：${esc([entry.siteId, ...boundExtraSites].join(' ↔ '))}（全链路对称互通，容器与代理独立）">互通 ${1 + boundExtraSites.length} 站</span>`
       : '';
     const who = `<strong>${esc(names(entry))}${slotPill}${multiSitePill}</strong><small>${esc(entry.employees.map(e => e.username).join('、'))}</small>`;
     const acts = `<div class="fid-master-acts">${entry.employees.map(e => `<span>${entry.employees.length > 1 ? esc(e.username) + (e.disabled ? '（已停用）' : '') + '：' : ''}${accountActs(e)}</span>`).join('')}</div>`;
@@ -1158,7 +1159,7 @@
     if (account.username === state.user.username) return '<span class="fid-master-quiet">当前账号</span>';
     if ((account.role || 'agent') !== 'agent' && state.user.role !== 'admin') return '<span class="fid-master-quiet">由管理员管理</span>';
     const id = esc(account.username);
-    return ((account.role || 'agent') === 'agent' ? `<button type="button" class="link" data-master="bindSites" data-id="${id}">多子站绑定</button><button type="button" class="link" data-master="handover" data-id="${id}">过户交接</button>` : '')
+    return ((account.role || 'agent') === 'agent' ? `<button type="button" class="link" data-master="bindSites" data-id="${id}">子站互联</button><button type="button" class="link" data-master="handover" data-id="${id}">过户交接</button>` : '')
       + `<button type="button" class="link" data-master="reset" data-id="${id}">重置密码</button>`
       + (account.disabled ? `<button type="button" class="link" data-master="enable" data-id="${id}">启用</button>` : `<button type="button" class="link" data-master="disable" data-id="${id}">停用封存</button>`)
       + ((account.role || 'agent') !== 'agent' || state.provisioned ? `<button type="button" class="link danger" data-master="remove" data-id="${id}">彻底销毁</button>` : '');
@@ -1257,9 +1258,21 @@
   }
   function bindSitesForm(username, problem = '') {
     const acc = state.users.find(u => u.username === username);
-    if (!acc || acc.role !== 'agent') return say('仅支持为员工账号配置多子站绑定。');
+    if (!acc || acc.role !== 'agent') return say('仅支持为员工账号配置子站双向互联。');
     const primary = String(acc.site || '').trim().toLowerCase();
-    const curExtra = new Set(Array.isArray(acc.extraSites) ? acc.extraSites.map(s => String(s).toLowerCase()) : []);
+    const connectedExtra = Array.isArray(acc.extraSites) ? acc.extraSites.map(s => String(s).toLowerCase()).filter(s => s && s !== primary) : [];
+    const connectedSet = new Set(connectedExtra);
+    const directSet = new Set();
+    if (Array.isArray(state.siteLinks) && state.siteLinks.length) {
+      for (const pair of state.siteLinks) {
+        if (!Array.isArray(pair) || pair.length < 2) continue;
+        const a = String(pair[0] || '').toLowerCase(), b = String(pair[1] || '').toLowerCase();
+        if (a === primary && b && b !== primary) directSet.add(b);
+        else if (b === primary && a && a !== primary) directSet.add(a);
+      }
+    } else {
+      for (const s of connectedExtra) directSet.add(s);
+    }
     const allCandidates = [...new Set([
       ...(Array.isArray(state.availableSites) ? state.availableSites : []),
       ...state.sites.map(s => s.siteId),
@@ -1271,25 +1284,31 @@
           const siteInfo = state.sites.find(s => s.siteId === sid);
           const ownerLabel = siteInfo ? names(siteInfo) : (state.users.find(u => u.site === sid)?.name || sid);
           const waCount = siteInfo ? `${siteInfo.waOnline || 0}/${siteInfo.waTotal || 0} 号在线` : '独立子站';
-          const checked = curExtra.has(sid) ? ' checked' : '';
+          const isDirect = directSet.has(sid);
+          const isIndirect = !isDirect && connectedSet.has(sid);
+          const checked = isDirect ? ' checked' : '';
+          const edgeTag = isDirect
+            ? '<span class="ms-slot-pill" style="display:inline-flex;align-items:center;white-space:nowrap;margin-left:4px;padding:1px 7px;border-radius:999px;font-size:11px;font-weight:600;background:#eff6ff;color:#1d4ed8;border:1px solid #bfdbfe;">直接连边</span>'
+            : (isIndirect ? '<span class="ms-slot-pill" style="display:inline-flex;align-items:center;white-space:nowrap;margin-left:4px;padding:1px 7px;border-radius:999px;font-size:11px;font-weight:600;background:#fef3c7;color:#92400e;border:1px solid #fde68a;">传递互通</span>' : '');
           return `<label class="ms-slot-row" style="cursor:pointer;gap:10px;">
             <span class="ms-slot-row-left" style="gap:8px;">
               <input type="checkbox" name="extraSites" value="${esc(sid)}"${checked}>
               <strong>${esc(ownerLabel)}</strong>
-              <code>${esc(sid)}</code>
+              <code>${esc(sid)}</code>${edgeTag}
             </span>
             <span class="fid-master-quiet">${esc(waCount)}</span>
           </label>`;
         }).join('')
-      : '<p class="fid-master-quiet">暂无其他可绑定的独立子站（先新建其他子站后即可勾选合并）。</p>';
+      : '<p class="fid-master-quiet">暂无其他可关联的子站（先新建其他子站后即可勾选建立双向连边）。</p>';
 
-    showDialog(`多子站逻辑合并绑定 · ${acc.name}（${acc.username}）`, `<form id="master-bind-sites" class="fid-master-form" data-id="${esc(acc.username)}" novalidate>
-      <p>勾选的子站将在该客服的 iOS App 内<strong>逻辑合并</strong>为统一收件箱、实时推送与 V2 客户档案，同时各子站容器、OpenWA 号码与数据库在底层保持 <strong>100% 物理隔离</strong>。</p>
-      <p class="fid-master-quiet">主子站（固定归属）：<code>${esc(primary || '—')}</code> · 当前合计绑定 <strong>${1 + curExtra.size}</strong> 个子站</p>
+    const groupSummary = [primary || '—', ...connectedExtra].join(' ↔ ');
+    showDialog(`子站双向互联 · ${acc.name}（${acc.username}）`, `<form id="master-bind-sites" class="fid-master-form" data-id="${esc(acc.username)}" novalidate>
+      <p>子站关联按<strong>无向图连边</strong>生效（<code>账号A ↔ 子站A ↔ 子站B ↔ 账号B</code>）：任一侧勾选建立连边后，同一连通组内的全部子站在移动端收件箱、APNs 推送与 CRM（客户/订单/待办/邮件）上<strong>全链路对称互通</strong>；各子站容器与代理出口仍保持独立。</p>
+      <p class="fid-master-quiet">当前连通互通组（共 <strong>${1 + connectedExtra.length}</strong> 站）：<code>${esc(groupSummary)}</code></p>
       <div class="ms-slot-list" style="max-height:280px;overflow:auto;">${rowsHtml}</div>
-      <p class="fid-master-tip">标签与会话分组以主子站为统一口径；停用被绑定的独立子站原登录账号不会关闭其工作区容器。</p>
+      <p class="fid-master-tip">勾选/取消仅调整与 <code>${esc(primary)}</code> 直接相连的边；若某子站标为「传递互通」，说明通过其他中间子站连通。停用任意账号仅禁登，不会关闭共享子站容器。</p>
       <p class="fid-master-problem" role="alert" ${problem ? '' : 'hidden'}>${esc(problem)}</p>
-    </form>`, '<button type="button" class="fid-btn" data-master="close">取消</button><button type="submit" form="master-bind-sites" class="fid-btn blue">保存绑定</button>');
+    </form>`, '<button type="button" class="fid-btn" data-master="close">取消</button><button type="submit" form="master-bind-sites" class="fid-btn blue">保存互联关系</button>');
   }
   async function saveBindSites(form) {
     const username = form.dataset.id;
@@ -1299,7 +1318,7 @@
     if (answer.status !== 200) return bindSitesForm(username, problemText(answer));
     closeDialog();
     const total = (answer.body?.user?.sites || []).length || (1 + extraSites.length);
-    say(`已更新「${label(username)}」的多子站绑定（共 ${total} 个子站，App 刷新即生效）。`);
+    say(`已更新「${label(username)}」的子站双向互联（当前连通组共 ${total} 个子站，双向对称实时生效）。`);
     load();
   }
   function handoverForm(username, problem = '', values = {}) {

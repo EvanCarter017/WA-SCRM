@@ -108,6 +108,18 @@ function openAuth(file, { now = () => Date.now() } = {}) {
       PRIMARY KEY (user_id, site)
     );
     CREATE INDEX IF NOT EXISTS idx_user_sites_site ON user_sites(site);
+    CREATE TABLE IF NOT EXISTS site_links (
+      site_a TEXT NOT NULL,
+      site_b TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (site_a, site_b),
+      CHECK (site_a < site_b)
+    );
+    CREATE INDEX IF NOT EXISTS idx_site_links_b ON site_links(site_b);
+    CREATE TABLE IF NOT EXISTS auth_meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
   `);
   // Idempotent migration for existing auth.db databases created before the 'tech' role existed.
   const usersDdl = String(db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'").get()?.sql || '');
@@ -143,6 +155,74 @@ function openAuth(file, { now = () => Date.now() } = {}) {
   walTimer.unref();
   const failures = new Map(); // username → { count, lockedUntil }
   const iso = () => new Date(now()).toISOString();
+  const normSite = raw => {
+    const s = String(raw || '').trim().toLowerCase();
+    return s && SITE_ID_RE.test(s) && !RESERVED_SITES.has(s) ? s : '';
+  };
+  const canonicalEdge = (a, b) => {
+    const sa = normSite(a), sb = normSite(b);
+    if (!sa || !sb || sa === sb) return null;
+    return sa < sb ? [sa, sb] : [sb, sa];
+  };
+  // One-time idempotent migration of legacy directed user_sites -> undirected site_links graph edges.
+  // Guarded by auth_meta so unlinking a migrated edge never resurrects on subsequent restarts.
+  if (!db.prepare("SELECT 1 FROM auth_meta WHERE key = 'site_links_migrated_v1'").get()) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const legacyEdges = db.prepare(`
+        SELECT u.site AS primary_site, us.site AS extra_site, us.created_at
+        FROM user_sites us
+        JOIN users u ON u.id = us.user_id
+        WHERE u.role = 'agent'
+        ORDER BY us.created_at ASC, us.rowid ASC
+      `).all();
+      const insEdge = db.prepare('INSERT OR IGNORE INTO site_links (site_a, site_b, created_at) VALUES (?, ?, ?)');
+      for (const e of legacyEdges) {
+        const pair = canonicalEdge(e.primary_site, e.extra_site);
+        if (pair) insEdge.run(pair[0], pair[1], e.created_at || iso());
+      }
+      db.prepare("INSERT OR REPLACE INTO auth_meta (key, value) VALUES ('site_links_migrated_v1', '1')").run();
+      db.exec('COMMIT');
+    } catch (err) {
+      try { db.exec('ROLLBACK'); } catch {}
+      throw err;
+    }
+  }
+  const listSiteLinks = () => db.prepare('SELECT site_a, site_b FROM site_links ORDER BY created_at ASC, rowid ASC')
+    .all()
+    .map(r => canonicalEdge(r.site_a, r.site_b))
+    .filter(Boolean);
+  // BFS connected component of an undirected site graph starting at `startSite`.
+  // Returns all other reachable sites in deterministic discovery order (direct neighbors first, then transitive hops).
+  const connectedSitesOf = startSite => {
+    const root = normSite(startSite);
+    if (!root) return [];
+    const edges = listSiteLinks();
+    if (!edges.length) return [];
+    const adj = new Map();
+    const pushAdj = (u, v) => {
+      if (!adj.has(u)) adj.set(u, []);
+      adj.get(u).push(v);
+    };
+    for (const [a, b] of edges) {
+      pushAdj(a, b);
+      pushAdj(b, a);
+    }
+    if (!adj.has(root)) return [];
+    const visited = new Set([root]);
+    const queue = [root];
+    const extra = [];
+    while (queue.length) {
+      const cur = queue.shift();
+      for (const next of (adj.get(cur) || [])) {
+        if (visited.has(next)) continue;
+        visited.add(next);
+        extra.push(next);
+        queue.push(next);
+      }
+    }
+    return extra;
+  };
   const listExtraSitesByUserId = userId => {
     if (!Number.isInteger(Number(userId)) || Number(userId) <= 0) return [];
     return db.prepare('SELECT site FROM user_sites WHERE user_id = ? ORDER BY created_at ASC, site ASC')
@@ -152,9 +232,9 @@ function openAuth(file, { now = () => Date.now() } = {}) {
   };
   const publicUser = row => {
     if (!row) return null;
-    const primarySite = row.site ? String(row.site).trim().toLowerCase() : null;
+    const primarySite = normSite(row.site) || null;
     const extraSites = row.role === 'agent'
-      ? listExtraSitesByUserId(row.id).filter(s => s !== primarySite)
+      ? (primarySite ? connectedSitesOf(primarySite) : listExtraSitesByUserId(row.id))
       : [];
     const sites = row.role === 'agent'
       ? [...(primarySite ? [primarySite] : []), ...extraSites]
@@ -369,7 +449,7 @@ function openAuth(file, { now = () => Date.now() } = {}) {
     if (!row) throw problem('unknown-user');
     if (row.role !== 'agent') throw problem('invalid-role');
     if (!Array.isArray(rawExtraSites)) throw problem('invalid-request');
-    const primary = String(row.site || '').trim().toLowerCase();
+    const primary = normSite(row.site);
     const cleaned = [];
     for (const item of rawExtraSites) {
       const slug = String(item || '').trim().toLowerCase();
@@ -381,9 +461,27 @@ function openAuth(file, { now = () => Date.now() } = {}) {
     const ts = iso();
     db.exec('BEGIN IMMEDIATE');
     try {
-      db.prepare('DELETE FROM user_sites WHERE user_id = ?').run(row.id);
-      const ins = db.prepare('INSERT INTO user_sites (user_id, site, created_at) VALUES (?, ?, ?)');
-      for (const slug of cleaned) ins.run(row.id, slug, ts);
+      if (primary) {
+        const keepNeighbors = new Set(cleaned);
+        const existing = db.prepare('SELECT site_a, site_b FROM site_links WHERE site_a = ? OR site_b = ?').all(primary, primary);
+        const delEdge = db.prepare('DELETE FROM site_links WHERE site_a = ? AND site_b = ?');
+        for (const e of existing) {
+          const other = e.site_a === primary ? e.site_b : e.site_a;
+          if (!keepNeighbors.has(other)) delEdge.run(e.site_a, e.site_b);
+        }
+        const insEdge = db.prepare('INSERT OR IGNORE INTO site_links (site_a, site_b, created_at) VALUES (?, ?, ?)');
+        for (const slug of cleaned) {
+          const pair = canonicalEdge(primary, slug);
+          if (pair) insEdge.run(pair[0], pair[1], ts);
+        }
+        if (connectedSitesOf(primary).length > MAX_EXTRA_SITES) {
+          throw problem('limit-reached');
+        }
+      } else {
+        db.prepare('DELETE FROM user_sites WHERE user_id = ?').run(row.id);
+        const ins = db.prepare('INSERT INTO user_sites (user_id, site, created_at) VALUES (?, ?, ?)');
+        for (const slug of cleaned) ins.run(row.id, slug, ts);
+      }
       db.exec('COMMIT');
     } catch (err) {
       try { db.exec('ROLLBACK'); } catch {}
@@ -393,22 +491,27 @@ function openAuth(file, { now = () => Date.now() } = {}) {
   }
 
   function listUsersForSite(siteId) {
-    const clean = String(siteId || '').trim().toLowerCase();
+    const clean = normSite(siteId);
     if (!clean) return [];
+    const comp = [clean, ...connectedSitesOf(clean)];
+    const ph = comp.map(() => '?').join(', ');
     const rows = db.prepare(`
       SELECT DISTINCT u.*
       FROM users u
       LEFT JOIN user_sites us ON us.user_id = u.id
       WHERE u.disabled = 0
         AND u.role = 'agent'
-        AND (lower(COALESCE(u.site, '')) = ? OR lower(COALESCE(us.site, '')) = ?)
+        AND (
+          lower(COALESCE(u.site, '')) IN (${ph})
+          OR (COALESCE(u.site, '') = '' AND lower(COALESCE(us.site, '')) IN (${ph}))
+        )
       ORDER BY u.id ASC
-    `).all(clean, clean);
+    `).all(...comp, ...comp);
     return rows.map(publicUser);
   }
 
   const listUsers = () => db.prepare('SELECT * FROM users ORDER BY username').all().map(publicUser);
-  return { createUser, resetPassword, changePassword, setRole, setDisabled, setUserSites, listUsersForSite, handoverUser, deleteUser, signIn, issueSession, sessionUser, signOut, revokeSessions, listUsers, close: () => { clearInterval(walTimer); try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {} db.close(); } };
+  return { createUser, resetPassword, changePassword, setRole, setDisabled, setUserSites, listSiteLinks, listUsersForSite, handoverUser, deleteUser, signIn, issueSession, sessionUser, signOut, revokeSessions, listUsers, close: () => { clearInterval(walTimer); try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {} db.close(); } };
 }
 
 module.exports = { openAuth, validPassword, userAllowedSites, userCanAccessSite, ROLES, PASSWORD_MIN, SESSION_IDLE_MS, SESSION_MAX_MS, LOCK_AFTER, LOCK_MS, MAX_EXTRA_SITES };

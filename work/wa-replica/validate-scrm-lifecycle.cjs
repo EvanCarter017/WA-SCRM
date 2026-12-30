@@ -1014,7 +1014,11 @@ assert(
     techBuiltJs.includes('/api/auth/wa-slots/quota') &&
     techBuiltJs.includes('proxyKey') &&
     masterBuiltJs.includes('/api/auth/wa-slots') &&
-    masterBuiltJs.includes('waSlotsManage'),
+    masterBuiltJs.includes('waSlotsManage') &&
+    masterBuiltJs.includes('siteLinks') &&
+    siteSources['site-auth.cjs'].includes('CREATE TABLE IF NOT EXISTS site_links') &&
+    siteSources['site-auth.cjs'].includes('connectedSitesOf') &&
+    siteSources['site-auth.cjs'].includes('listSiteLinks'),
     'MULTI-OPENWA GATE: 1-account-per-container provisioner, per-slot proxy relay, openwa-link routing, master quota APIs, and all 3 UI entries must stay wired'
   );
 }

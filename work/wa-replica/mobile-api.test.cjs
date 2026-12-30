@@ -1674,3 +1674,79 @@ test('Multi-site logical merge with physical isolation: ACL, /api/mobile/multi/*
     try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
   }
 });
+
+test('Undirected site graph (site_links): symmetric visibility, 3-node connected component, bridge unlink, and restart-safe legacy user_sites migration', async () => {
+  const { DatabaseSync } = require('node:sqlite');
+  const { openAuth, userAllowedSites, userCanAccessSite } = require('./site-auth.cjs');
+  const dir = makeTempDir('wa-site-graph-');
+  const dbPath = path.join(dir, 'auth.db');
+
+  // 1) Simulate a pre-existing legacy auth.db with only a directed user_sites row (mango -> lijun)
+  const raw = new DatabaseSync(dbPath);
+  raw.exec(`
+    CREATE TABLE users (
+      id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+      role TEXT NOT NULL, site TEXT, password TEXT NOT NULL,
+      must_change INTEGER NOT NULL DEFAULT 1, disabled INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL
+    );
+    CREATE TABLE sessions (token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL, created_at INTEGER NOT NULL, last_seen INTEGER NOT NULL);
+    CREATE TABLE user_sites (user_id INTEGER NOT NULL, site TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (user_id, site));
+  `);
+  const nowIso = new Date().toISOString();
+  raw.prepare(`INSERT INTO users (id, username, name, role, site, password, must_change, disabled, created_at) VALUES (1, 'mango', 'Mango', 'agent', 'mango', 'scrypt$00$00', 0, 0, ?)`).run(nowIso);
+  raw.prepare(`INSERT INTO users (id, username, name, role, site, password, must_change, disabled, created_at) VALUES (2, 'lijun', 'Lijun', 'agent', 'lijun', 'scrypt$00$00', 0, 0, ?)`).run(nowIso);
+  raw.prepare(`INSERT INTO users (id, username, name, role, site, password, must_change, disabled, created_at) VALUES (3, 'yang', 'Yang', 'agent', 'yang', 'scrypt$00$00', 0, 0, ?)`).run(nowIso);
+  raw.prepare(`INSERT INTO user_sites (user_id, site, created_at) VALUES (1, 'lijun', ?)`).run(nowIso);
+  raw.close();
+
+  // 2) Opening auth migrates legacy mango -> lijun into undirected edge lijun <-> mango
+  let auth = openAuth(dbPath);
+  try {
+    assert.deepEqual(auth.listSiteLinks(), [['lijun', 'mango']]);
+    const users1 = auth.listUsers();
+    const uMango1 = users1.find(u => u.username === 'mango');
+    const uLijun1 = users1.find(u => u.username === 'lijun');
+    const uYang1 = users1.find(u => u.username === 'yang');
+
+    assert.deepEqual(uMango1.sites, ['mango', 'lijun']);
+    assert.deepEqual(uLijun1.sites, ['lijun', 'mango'], 'lijun MUST symmetrically see mango!');
+    assert.deepEqual(uYang1.sites, ['yang']);
+    assert.equal(userCanAccessSite(uLijun1, 'mango'), true);
+    assert.equal(userCanAccessSite(uMango1, 'lijun'), true);
+    assert.deepEqual(auth.listUsersForSite('mango').map(u => u.username).sort(), ['lijun', 'mango']);
+    assert.deepEqual(auth.listUsersForSite('lijun').map(u => u.username).sort(), ['lijun', 'mango']);
+
+    // 3) Add edge lijun <-> yang (keeping lijun <-> mango) -> 3-node connected component {mango, lijun, yang}!
+    auth.setUserSites('lijun', ['mango', 'yang']);
+    assert.deepEqual(auth.listSiteLinks(), [['lijun', 'mango'], ['lijun', 'yang']]);
+    const users2 = auth.listUsers();
+    const uMango2 = users2.find(u => u.username === 'mango');
+    const uLijun2 = users2.find(u => u.username === 'lijun');
+    const uYang2 = users2.find(u => u.username === 'yang');
+
+    assert.deepEqual(userAllowedSites(uMango2).sort(), ['lijun', 'mango', 'yang']);
+    assert.deepEqual(userAllowedSites(uLijun2).sort(), ['lijun', 'mango', 'yang']);
+    assert.deepEqual(userAllowedSites(uYang2).sort(), ['lijun', 'mango', 'yang']);
+    assert.deepEqual(auth.listUsersForSite('mango').map(u => u.username).sort(), ['lijun', 'mango', 'yang']);
+    assert.deepEqual(auth.listUsersForSite('yang').map(u => u.username).sort(), ['lijun', 'mango', 'yang']);
+
+    // 4) Remove bridge edge lijun <-> mango from lijun's side (leaving only lijun <-> yang)
+    auth.setUserSites('lijun', ['yang']);
+    assert.deepEqual(auth.listSiteLinks(), [['lijun', 'yang']]);
+    const users3 = auth.listUsers();
+    assert.deepEqual(users3.find(u => u.username === 'mango').sites, ['mango']);
+    assert.deepEqual(users3.find(u => u.username === 'lijun').sites, ['lijun', 'yang']);
+    assert.deepEqual(users3.find(u => u.username === 'yang').sites, ['yang', 'lijun']);
+    assert.deepEqual(auth.listUsersForSite('mango').map(u => u.username).sort(), ['mango']);
+    assert.deepEqual(auth.listUsersForSite('yang').map(u => u.username).sort(), ['lijun', 'yang']);
+
+    // 5) Reopen auth.db: deleted legacy edge mango <-> lijun MUST NOT resurrect!
+    auth.close();
+    auth = openAuth(dbPath);
+    assert.deepEqual(auth.listSiteLinks(), [['lijun', 'yang']]);
+    assert.deepEqual(auth.listUsers().find(u => u.username === 'mango').sites, ['mango']);
+  } finally {
+    try { auth.close(); } catch {}
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});
