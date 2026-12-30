@@ -1009,6 +1009,7 @@ assert(
     appJs.includes('openwaMigrateSlotAsk') &&
     appJs.includes('openwaDuplicatePhoneMessage') &&
     appJs.includes('openwaReconnectExisting') &&
+    appJs.includes("const nextName = String(link.name || '').trim();") &&
     appJs.includes('migrate-slot') &&
     techBuiltJs.includes('/api/auth/wa-slots/quota') &&
     techBuiltJs.includes('proxyKey') &&

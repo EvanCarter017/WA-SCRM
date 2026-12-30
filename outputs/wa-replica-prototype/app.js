@@ -4074,7 +4074,15 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
       accountsById,
       room: authBody?.room || null,
     };
-    if (renderAfter && ui.view === 'numbers') render();
+    let syncedAcc = false;
+    if (waRes.status === 200 && waRes.body?.reachable && Array.isArray(data?.accounts)) {
+      for (const a of data.accounts) {
+        const live = accountsById.get(a.id);
+        if (live && openwaSetState(a, live)) syncedAcc = true;
+      }
+      if (syncedAcc) persist();
+    }
+    if ((renderAfter && ui.view === 'numbers') || syncedAcc) render();
     return openwaSlotsMeta;
   }
   function openwaStopScan(accountId, { keepalive = false } = {}) {
@@ -4961,17 +4969,19 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
 
   // The page's three states of a number: online, reconnect (it was linked and is not connected now), pending.
   function openwaSetState(a, link) {
-    const before = a.state + '|' + a.linkState + '|' + a.number;
+    const before = a.state + '|' + a.linkState + '|' + a.number + '|' + a.name;
     if (link.state === 'online') {
       Object.assign(a, { state: 'online', linked: true, lastSync: '刚刚' });
       if (link.phone) a.number = '+' + link.phone;
+      const nextName = String(link.name || '').trim();
+      if (nextName) a.name = nextName;
     } else if (a.linked || a.state === 'reconnect') {
       Object.assign(a, { state: 'reconnect', linked: true, lastSync: a.state === 'reconnect' ? a.lastSync : '已断开' });
     } else {
       a.state = 'pending';
     }
     a.linkState = link.state;
-    return before !== a.state + '|' + a.linkState + '|' + a.number;
+    return before !== a.state + '|' + a.linkState + '|' + a.number + '|' + a.name;
   }
 
   // 号码管理 is a page of its own (plan 090): the menu leads to it, and the chat page has no switch any more.
