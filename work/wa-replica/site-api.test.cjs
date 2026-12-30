@@ -1739,3 +1739,72 @@ test('group chats (@g.us / isGroup) are excluded from supervisor overview custom
     masterApi.close();
   }
 });
+
+test('real-time build-stream SSE: serves /api/site/build-stream and /tech/api/site/build-stream with APP_BUILD and drains cleanly', async () => {
+  const start = env => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [path.join(__dirname, 'serve.cjs'), '0'], { env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    child.stdout.on('data', chunk => { out += chunk; const m = out.match(/PREVIEW_URL=(http:\/\/127\.0\.0\.1:\d+)/); if (m) resolve({ child, base: m[1] }); });
+    child.on('exit', code => reject(new Error('serve.cjs exited early: ' + code)));
+    setTimeout(() => reject(new Error('serve.cjs did not start')), 8000);
+  });
+  const srv = await start({ WA_SCRM_DATA_DIR: '', WA_SCRM_AI_ENV: '', WA_SCRM_BUILD_OVERRIDE: 'deadbeef1234' });
+  try {
+    const statusRes = await fetch(srv.base + '/api/site/status');
+    assert.equal(statusRes.headers.get('x-wa-build'), 'deadbeef1234');
+    assert.equal((await fetch(srv.base + '/api/site/build-stream', { method: 'POST' })).status, 405);
+
+    const readFirstFrame = (urlPath) => new Promise((resolve, reject) => {
+      const u = new URL(urlPath, srv.base);
+      const req = http.get(u, res => {
+        assert.equal(res.statusCode, 200);
+        assert.match(String(res.headers['content-type'] || ''), /text\/event-stream/i);
+        assert.equal(res.headers['x-wa-build'], 'deadbeef1234');
+        let buf = '';
+        res.setEncoding('utf8');
+        res.on('data', chunk => {
+          buf += chunk;
+          if (buf.includes('\n\n')) {
+            req.destroy();
+            resolve(buf);
+          }
+        });
+      });
+      req.on('error', err => { if (err.code !== 'ECONNRESET') reject(err); });
+      setTimeout(() => { req.destroy(); reject(new Error('SSE timeout for ' + urlPath)); }, 4000);
+    });
+
+    const mainFrame = await readFirstFrame('/api/site/build-stream');
+    assert.match(mainFrame, /event: build/);
+    assert.match(mainFrame, /"build":"deadbeef1234"/);
+
+    const techFrame = await readFirstFrame('/tech/api/site/build-stream');
+    assert.match(techFrame, /event: build/);
+    assert.match(techFrame, /"build":"deadbeef1234"/);
+
+    if (process.platform !== 'win32') {
+      const restartSeen = await new Promise((resolve, reject) => {
+        let buf = '';
+        const req = http.get(new URL('/api/site/build-stream', srv.base), res => {
+          res.setEncoding('utf8');
+          res.on('data', chunk => {
+            buf += chunk;
+            if (buf.includes('event: build') && !srv.child.killed) {
+              srv.child.kill('SIGTERM');
+            }
+            if (buf.includes('event: restarting')) {
+              req.destroy();
+              resolve(buf);
+            }
+          });
+          res.on('end', () => resolve(buf));
+        });
+        req.on('error', err => { if (err.code !== 'ECONNRESET') reject(err); });
+        setTimeout(() => { req.destroy(); reject(new Error('restarting event timeout')); }, 5000);
+      });
+      assert.match(restartSeen, /event: restarting/);
+    }
+  } finally {
+    try { srv.child.kill(); } catch {}
+  }
+});

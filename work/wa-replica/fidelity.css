@@ -3786,8 +3786,16 @@ svg.tech-viz-ring { width:72px; height:72px; min-width:72px; min-height:72px; fl
   font-size:13px;
   line-height:1.3;
 }
+.wa-update-banner.is-urgent {
+  background:#fffbeb;
+  border-color:#fcd34d;
+  color:#92400e;
+}
+.wa-update-banner.is-urgent .wa-update-banner-btn.is-primary { background:#d97706; border-color:#d97706; }
+.wa-update-banner.is-urgent .wa-update-banner-btn.is-primary:hover { background:#b45309; }
 .wa-update-banner[hidden] { display:none !important; }
 .wa-update-banner-text { font-weight:500; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.wa-update-banner-count { display:inline-block; min-width:1.4em; text-align:center; font-weight:700; font-variant-numeric:tabular-nums; }
 .wa-update-banner-btn {
   flex:none;
   height:28px;

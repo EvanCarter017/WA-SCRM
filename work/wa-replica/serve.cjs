@@ -19,7 +19,9 @@ function computeAppBuild() {
   }
   return count ? hash.digest('hex').slice(0, 12) : '';
 }
-const APP_BUILD = computeAppBuild();
+const APP_BUILD_OVERRIDE_RE = /^[a-f0-9]{8,32}$/i;
+const envAppBuildOverride = String(process.env.WA_SCRM_BUILD_OVERRIDE || '').trim();
+const APP_BUILD = APP_BUILD_OVERRIDE_RE.test(envAppBuildOverride) ? envAppBuildOverride : computeAppBuild();
 const port = Number(process.argv[2] || 56141);
 // With WA_SCRM_DATA_DIR set, the server keeps the accounts and the data of one sub-site (site-api.cjs; needs
 // Node 22.13 or newer), the AI relay answers signed-in users only, and the sub-site can be linked to its own
@@ -60,6 +62,55 @@ const v3Gov = site && (site.siteId === 'master' || site.siteId === 'default')
 // that wrong attempts to sign in are counted by one server.
 const named = site ? '/site/' + site.siteId : null;
 const EXPOSE_BUILD = Boolean(APP_BUILD) && (!site || site.siteId === 'master' || site.siteId === 'default');
+const buildStreamClients = new Set();
+const BUILD_STREAM_MAX = 2000;
+const BUILD_STREAM_PING_MS = 25000;
+
+function handleBuildStream(req, res) {
+  if (req.method !== 'GET') {
+    res.writeHead(405, { Allow: 'GET', ...SEC_HEADERS });
+    return res.end('Method not allowed');
+  }
+  if (buildStreamClients.size >= BUILD_STREAM_MAX) {
+    const oldest = buildStreamClients.values().next().value;
+    if (oldest) oldest.close();
+  }
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+    ...SEC_HEADERS,
+  });
+  res.write(`retry: 2500\nevent: build\ndata: ${JSON.stringify({ build: APP_BUILD })}\n\n`);
+  const ping = setInterval(() => {
+    if (res.writableEnded || res.destroyed) return;
+    try { res.write(': ping\n\n'); } catch {}
+  }, BUILD_STREAM_PING_MS);
+  ping.unref();
+  let ended = false;
+  const client = {
+    close() {
+      if (ended) return;
+      ended = true;
+      clearInterval(ping);
+      buildStreamClients.delete(client);
+      if (!res.writableEnded && !res.destroyed) {
+        try { res.end(); } catch {}
+      }
+    },
+    notifyRestart() {
+      if (ended) return;
+      if (!res.writableEnded && !res.destroyed) {
+        try { res.write(`event: restarting\ndata: ${JSON.stringify({ reason: 'upgrade' })}\n\n`); } catch {}
+      }
+      client.close();
+    },
+  };
+  buildStreamClients.add(client);
+  req.on('close', client.close);
+  res.on('close', client.close);
+}
 const mime = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
@@ -173,6 +224,9 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/health' && req.method === 'GET') {
       return sendJson(res, 200, { ok: true, service: 'wa-scrm', site: site ? site.siteId : 'preview', time: new Date().toISOString() });
     }
+    if (EXPOSE_BUILD && (pathname === '/api/site/build-stream' || pathname === '/tech/api/site/build-stream')) {
+      return handleBuildStream(req, res);
+    }
     if (named && (pathname === named + '/api/data' || pathname.startsWith(named + '/api/wa/'))) pathname = pathname.slice(named.length);
     if (named && pathname.startsWith(named + '/api/mobile/')) pathname = pathname.slice(named.length);
     if (mobileApi && mobileApi.isMobileRoute(pathname)) {
@@ -238,6 +292,10 @@ function closeResources() {
 function shutdown() {
   if (closing) return;
   closing = true;
+  // Notify connected web browsers immediately before restart so they reconnect and pick up the new APP_BUILD in seconds.
+  for (const client of [...buildStreamClients]) {
+    try { client.notifyRestart(); } catch {}
+  }
   // Release parked /api/wa/events long-poll waiters and mobile SSE streams immediately while letting in-flight sends/saves finish up to 7.5s.
   try { mobileApi?.close?.(); } catch {}
   try { waLink?.drain?.(); } catch {}

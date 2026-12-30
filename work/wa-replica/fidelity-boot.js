@@ -34,15 +34,106 @@
 
   const BUILD_TAG_RE = /^[a-f0-9]{8,32}$/i;
   const BUILD_CHECK_MS = 90000;
-  const BUILD_SNOOZE_MS = 10 * 60 * 1000;
+  const BUILD_FORCE_COUNTDOWN_SEC = 15;
+  const BUILD_SNOOZE_ONCE_MS = 60 * 1000;
+  const BUILD_IDLE_MS = 60 * 1000;
+  const BUILD_LOOP_GUARD_MS = 60 * 1000;
+  const BUILD_RELOAD_GUARD_KEY = 'wa_scrm_auto_reload_guard';
   let clientBuild = '';
   let pendingBuild = '';
   let buildSnoozedUntil = 0;
+  let buildSnoozeUsed = false;
   let buildCheckAt = 0;
   let buildChecking = false;
+  let buildReloading = false;
+  let buildCountdownLeft = 0;
+  let buildCountdownTimer = null;
+  let buildSnoozeWakeTimer = null;
+  let buildStream = null;
+  let buildStreamRetryTimer = null;
+  let buildStreamAttempts = 0;
+  let lastUserActiveAt = Date.now();
+  let lastActivitySampleAt = 0;
 
-  function showUpdateBanner() {
-    if (!pendingBuild || Date.now() < buildSnoozedUntil) return;
+  const markUserActive = () => {
+    const now = Date.now();
+    if (now - lastActivitySampleAt < 1000) return;
+    lastActivitySampleAt = now;
+    lastUserActiveAt = now;
+  };
+  for (const evName of ['pointerdown', 'keydown', 'input', 'wheel']) {
+    window.addEventListener(evName, markUserActive, { passive: true, capture: true });
+  }
+
+  function isUserActivelyEditing() {
+    if (document.querySelector('dialog[open]')) return true;
+    const el = document.activeElement;
+    if (!el || el === document.body || el === document.documentElement) return false;
+    if (el.isContentEditable) return String(el.textContent || '').trim().length > 0;
+    const tag = String(el.tagName || '').toUpperCase();
+    if (tag === 'TEXTAREA') return true;
+    if (tag === 'INPUT') {
+      const t = String(el.type || 'text').toLowerCase();
+      return !['button', 'submit', 'reset', 'checkbox', 'radio', 'file'].includes(t);
+    }
+    return false;
+  }
+
+  function isEmptyLoginScreen() {
+    const login = $('#subsite-login');
+    if (!login || login.hidden) return false;
+    const u = String(screen.signIn?.elements?.username?.value || '').trim();
+    const p = String(screen.signIn?.elements?.password?.value || '').trim();
+    return !u && !p;
+  }
+
+  function canAutoReloadForBuild(targetBuild) {
+    if (!targetBuild) return false;
+    try {
+      const raw = sessionStorage.getItem(BUILD_RELOAD_GUARD_KEY);
+      if (!raw) return true;
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.build === targetBuild && Date.now() - Number(parsed.ts || 0) < BUILD_LOOP_GUARD_MS) {
+        return false;
+      }
+    } catch {}
+    return true;
+  }
+
+  function recordAutoReloadGuard(targetBuild) {
+    try {
+      sessionStorage.setItem(BUILD_RELOAD_GUARD_KEY, JSON.stringify({ build: targetBuild, ts: Date.now() }));
+    } catch {}
+  }
+
+  function stopBuildTimers() {
+    if (buildCountdownTimer) { clearInterval(buildCountdownTimer); buildCountdownTimer = null; }
+    if (buildSnoozeWakeTimer) { clearTimeout(buildSnoozeWakeTimer); buildSnoozeWakeTimer = null; }
+  }
+
+  async function triggerForceReload(targetBuild = pendingBuild, { manual = false } = {}) {
+    if (buildReloading) return;
+    buildReloading = true;
+    stopBuildTimers();
+    if (!manual && targetBuild) recordAutoReloadGuard(targetBuild);
+    const bar = $('#wa-update-banner');
+    if (bar && !bar.hidden) {
+      const reloadBtn = bar.querySelector('[data-wa-update-reload]');
+      const laterBtn = bar.querySelector('[data-wa-update-later]');
+      const text = bar.querySelector('.wa-update-banner-text');
+      if (reloadBtn) { reloadBtn.disabled = true; reloadBtn.textContent = '正在保存…'; }
+      if (laterBtn) laterBtn.hidden = true;
+      if (text) text.textContent = '正在安全保存并更新至新版本…';
+    }
+    try {
+      if (typeof window.WA_SITE?.flushNow === 'function') {
+        await Promise.race([window.WA_SITE.flushNow(), new Promise(r => setTimeout(r, 3000))]);
+      }
+    } catch {}
+    location.reload();
+  }
+
+  function ensureUpdateBanner() {
     let bar = $('#wa-update-banner');
     if (!bar) {
       bar = document.createElement('div');
@@ -52,42 +143,130 @@
       bar.setAttribute('aria-live', 'polite');
       const text = document.createElement('span');
       text.className = 'wa-update-banner-text';
-      text.textContent = '系统已更新到新版本，刷新页面后生效';
       const reloadBtn = document.createElement('button');
       reloadBtn.type = 'button';
       reloadBtn.className = 'wa-update-banner-btn is-primary';
+      reloadBtn.setAttribute('data-wa-update-reload', '1');
       reloadBtn.textContent = '立即刷新';
-      reloadBtn.addEventListener('click', async () => {
-        reloadBtn.disabled = true;
-        reloadBtn.textContent = '正在保存…';
-        try {
-          if (typeof window.WA_SITE?.flushNow === 'function') {
-            await Promise.race([window.WA_SITE.flushNow(), new Promise(r => setTimeout(r, 3000))]);
-          }
-        } catch {}
-        location.reload();
-      });
+      reloadBtn.addEventListener('click', () => { triggerForceReload(pendingBuild, { manual: true }); });
       const laterBtn = document.createElement('button');
       laterBtn.type = 'button';
       laterBtn.className = 'wa-update-banner-btn';
-      laterBtn.textContent = '稍后';
+      laterBtn.setAttribute('data-wa-update-later', '1');
+      laterBtn.textContent = '稍等 1 分钟';
       laterBtn.addEventListener('click', () => {
-        buildSnoozedUntil = Date.now() + BUILD_SNOOZE_MS;
+        if (buildSnoozeUsed || buildReloading) return;
+        buildSnoozeUsed = true;
+        buildSnoozedUntil = Date.now() + BUILD_SNOOZE_ONCE_MS;
+        stopBuildTimers();
         bar.hidden = true;
+        buildSnoozeWakeTimer = setTimeout(() => {
+          buildSnoozeWakeTimer = null;
+          if (!pendingBuild || buildReloading) return;
+          handlePendingBuildUpdate();
+        }, BUILD_SNOOZE_ONCE_MS);
       });
       bar.append(text, reloadBtn, laterBtn);
       document.body.appendChild(bar);
     }
+    return bar;
+  }
+
+  function renderUpdateBannerState({ manualOnly = false } = {}) {
+    const bar = ensureUpdateBanner();
+    const text = bar.querySelector('.wa-update-banner-text');
+    const laterBtn = bar.querySelector('[data-wa-update-later]');
+    const reloadBtn = bar.querySelector('[data-wa-update-reload]');
+    if (manualOnly) {
+      bar.classList.add('is-urgent');
+      if (text) text.textContent = '系统已发布新版本，请点击立即刷新（如仍未更新请按 Ctrl+F5）';
+      if (laterBtn) laterBtn.hidden = true;
+      if (reloadBtn) { reloadBtn.disabled = false; reloadBtn.textContent = '立即刷新'; }
+      bar.hidden = false;
+      return;
+    }
+    const sec = Math.max(1, buildCountdownLeft);
+    bar.classList.toggle('is-urgent', buildSnoozeUsed || sec <= 5);
+    if (text) {
+      text.replaceChildren(
+        document.createTextNode('系统已发布新版本，'),
+        Object.assign(document.createElement('span'), { className: 'wa-update-banner-count', textContent: String(sec) }),
+        document.createTextNode(buildSnoozeUsed ? ' 秒后强制刷新' : ' 秒后自动保存并刷新'),
+      );
+    }
+    if (laterBtn) laterBtn.hidden = buildSnoozeUsed;
+    if (reloadBtn && !buildReloading) { reloadBtn.disabled = false; reloadBtn.textContent = '立即刷新'; }
     bar.hidden = false;
+  }
+
+  function showUpdateBanner() {
+    if (!pendingBuild || buildReloading) return;
+    if (Date.now() < buildSnoozedUntil) return;
+    if (!canAutoReloadForBuild(pendingBuild)) {
+      stopBuildTimers();
+      renderUpdateBannerState({ manualOnly: true });
+      return;
+    }
+    if (buildCountdownTimer) {
+      renderUpdateBannerState({ manualOnly: false });
+      return;
+    }
+    buildCountdownLeft = BUILD_FORCE_COUNTDOWN_SEC;
+    renderUpdateBannerState({ manualOnly: false });
+    buildCountdownTimer = setInterval(() => {
+      if (buildReloading) { stopBuildTimers(); return; }
+      if (document.hidden) {
+        triggerForceReload(pendingBuild);
+        return;
+      }
+      buildCountdownLeft -= 1;
+      if (buildCountdownLeft <= 0) {
+        triggerForceReload(pendingBuild);
+        return;
+      }
+      renderUpdateBannerState({ manualOnly: false });
+    }, 1000);
+  }
+
+  function handlePendingBuildUpdate() {
+    if (!pendingBuild || buildReloading) return;
+    if (!canAutoReloadForBuild(pendingBuild)) {
+      stopBuildTimers();
+      renderUpdateBannerState({ manualOnly: true });
+      return;
+    }
+    if (document.hidden || isEmptyLoginScreen()) {
+      triggerForceReload(pendingBuild);
+      return;
+    }
+    const idleFor = Date.now() - lastUserActiveAt;
+    if (idleFor >= BUILD_IDLE_MS && !isUserActivelyEditing()) {
+      triggerForceReload(pendingBuild);
+      return;
+    }
+    if (Date.now() < buildSnoozedUntil) return;
+    showUpdateBanner();
   }
 
   function observeBuild(raw) {
     const tag = typeof raw === 'string' ? raw.trim() : '';
     if (!BUILD_TAG_RE.test(tag)) return;
-    if (!clientBuild) { clientBuild = tag; return; }
+    if (!clientBuild) {
+      clientBuild = tag;
+      try {
+        const prev = JSON.parse(sessionStorage.getItem(BUILD_RELOAD_GUARD_KEY) || 'null');
+        if (prev && prev.build === tag) sessionStorage.removeItem(BUILD_RELOAD_GUARD_KEY);
+      } catch {}
+      return;
+    }
     if (tag !== clientBuild) {
-      pendingBuild = tag;
-      showUpdateBanner();
+      if (tag !== pendingBuild) {
+        pendingBuild = tag;
+        buildSnoozeUsed = false;
+        buildSnoozedUntil = 0;
+        stopBuildTimers();
+      }
+      handlePendingBuildUpdate();
     }
   }
 
@@ -99,8 +278,9 @@
       });
 
   async function checkServerBuild(force = false) {
-    if (buildChecking || document.hidden || !clientBuild) return;
+    if (buildChecking || !clientBuild) return;
     const now = Date.now();
+    if (!force && document.hidden) return;
     if (!force && buildCheckAt && now - buildCheckAt < 30000) return;
     buildChecking = true;
     buildCheckAt = now;
@@ -109,14 +289,86 @@
     } catch {}
     finally { buildChecking = false; }
   }
+
+  function closeBuildStream() {
+    if (buildStreamRetryTimer) { clearTimeout(buildStreamRetryTimer); buildStreamRetryTimer = null; }
+    if (buildStream) {
+      try { buildStream.close(); } catch {}
+      buildStream = null;
+    }
+  }
+
+  function scheduleBuildStreamReconnect(delayMs) {
+    if (buildReloading || buildStreamRetryTimer) return;
+    const wait = typeof delayMs === 'number'
+      ? delayMs
+      : Math.min(30000, Math.round(2500 * Math.pow(1.6, Math.min(buildStreamAttempts, 6))));
+    buildStreamAttempts += 1;
+    buildStreamRetryTimer = setTimeout(() => {
+      buildStreamRetryTimer = null;
+      connectBuildStream();
+    }, wait);
+  }
+
+  function connectBuildStream() {
+    if (buildReloading || typeof EventSource !== 'function' || buildStream) return;
+    let es;
+    try {
+      es = new EventSource(apiPrefix + '/api/site/build-stream');
+    } catch {
+      scheduleBuildStreamReconnect(15000);
+      return;
+    }
+    buildStream = es;
+    es.addEventListener('build', ev => {
+      buildStreamAttempts = 0;
+      try {
+        const msg = JSON.parse(String(ev.data || '{}'));
+        if (msg && msg.build) observeBuild(msg.build);
+      } catch {}
+    });
+    es.addEventListener('restarting', () => {
+      closeBuildStream();
+      buildStreamAttempts = 0;
+      // Server announced an imminent upgrade restart: probe & reconnect quickly within ~2s.
+      scheduleBuildStreamReconnect(2000);
+      setTimeout(() => { if (!buildReloading) checkServerBuild(true); }, 2200);
+    });
+    es.onerror = () => {
+      if (buildStream === es) {
+        try { es.close(); } catch {}
+        buildStream = null;
+      }
+      scheduleBuildStreamReconnect();
+    };
+  }
+
+  connectBuildStream();
+  window.addEventListener('pagehide', closeBuildStream);
+  window.WA_BUILD = {
+    current: () => clientBuild,
+    pending: () => pendingBuild,
+    snoozeUsed: () => buildSnoozeUsed,
+    countdown: () => buildCountdownLeft,
+    checkNow: () => checkServerBuild(true),
+  };
+
   setInterval(() => {
-    if (document.hidden) return;
-    if (pendingBuild && Date.now() >= buildSnoozedUntil) showUpdateBanner();
-    else checkServerBuild(false);
+    if (pendingBuild) handlePendingBuildUpdate();
+    else if (!document.hidden) checkServerBuild(false);
   }, BUILD_CHECK_MS);
   document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      // Tab moved to background while a new build is pending -> safely flush & reload silently.
+      if (pendingBuild && canAutoReloadForBuild(pendingBuild)) triggerForceReload(pendingBuild);
+      return;
+    }
     if (document.visibilityState !== 'visible') return;
-    if (pendingBuild && Date.now() >= buildSnoozedUntil) showUpdateBanner();
+    if (!buildStream) {
+      buildStreamAttempts = 0;
+      connectBuildStream();
+    }
+    if (pendingBuild) handlePendingBuildUpdate();
     else checkServerBuild(false);
   });
 

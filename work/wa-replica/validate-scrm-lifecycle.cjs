@@ -743,9 +743,10 @@ for (const required of ["'/api/ai/rewrite': ['rewrite', rewrite]", "function rew
 }
 assert(!/persona/i.test(relaySource.slice(relaySource.indexOf('function replyPrompt('), relaySource.indexOf('function replyTurn('))) && !/persona/i.test(aiSource.slice(aiSource.indexOf('function aiOutboundInput('), aiSource.indexOf('// Send guard.'))), 'translating a reply must not use a persona');
 assert(appJs.includes('priceQuoteButton()+aiRewriteButton()'), 'the 改写 chip must sit in the toolbar of the message box');
-// Frontend version-drift banner + post-deploy health audit guardrails
-assert(serveSource.includes("res.setHeader('X-WA-Build', APP_BUILD)"), 'serve.cjs must expose X-WA-Build header on master/default');
-assert(bootSource.includes("observeBuild(response.headers?.get?.('X-WA-Build'))") && bootSource.includes("bar.id = 'wa-update-banner'"), 'fidelity-boot.js must detect X-WA-Build drift and show non-intrusive update banner');
+// Frontend version-drift real-time SSE push, countdown auto-force-refresh + post-deploy health audit guardrails
+assert(serveSource.includes("res.setHeader('X-WA-Build', APP_BUILD)") && serveSource.includes("pathname === '/api/site/build-stream' || pathname === '/tech/api/site/build-stream'"), 'serve.cjs must expose X-WA-Build header and real-time build-stream SSE on master/default');
+assert(deploy('gateway.conf').includes('location ~ ^(?:/tech)?/api/site/build-stream$'), 'deploy/gateway.conf must proxy /api/site/build-stream and /tech/api/site/build-stream unbuffered to master');
+assert(bootSource.includes("observeBuild(response.headers?.get?.('X-WA-Build'))") && bootSource.includes("bar.id = 'wa-update-banner'") && bootSource.includes("new EventSource(apiPrefix + '/api/site/build-stream')") && bootSource.includes('const BUILD_FORCE_COUNTDOWN_SEC = 15;') && bootSource.includes('const BUILD_RELOAD_GUARD_KEY ='), 'fidelity-boot.js must connect build-stream SSE, run 15s countdown auto-force-refresh with single snooze & loop guard');
 assert(fs.existsSync(path.join(__dirname, 'health-audit.cjs')) && fs.existsSync(path.join(__dirname, 'health-audit.test.cjs')), 'post-deploy health-audit script and unit tests must exist');
 assert(read(path.join(__dirname, 'openwa-link.cjs')).includes("'POST /api/wa/send-material': async req => {") && appJs.includes("openwaCall('POST', 'send-material'"), 'server-direct material sending must be implemented and wired into app.js');
 for (const [routeKey, clientPath] of [
