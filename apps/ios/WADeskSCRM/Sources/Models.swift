@@ -177,14 +177,15 @@ public struct MobileLoginResponse: Codable, Sendable, Equatable {
         tokenType = (try? c.decodeIfPresent(String.self, forKey: .tokenType)) ?? "Bearer"
         expiresInSeconds = (try? c.decodeIfPresent(Int.self, forKey: .expiresInSeconds)) ?? 2592000
         user = try c.decode(MobileUser.self, forKey: .user)
-        site = (try? c.decodeIfPresent(String.self, forKey: .site)) ?? user.site ?? "master"
+        let decodedSite = (try? c.decodeIfPresent(String.self, forKey: .site)) ?? user.site ?? "master"
+        site = decodedSite
         let rawExtra = (try? c.decodeIfPresent([String].self, forKey: .extraSites)) ?? user.extraSites
         let rawSites = (try? c.decodeIfPresent([String].self, forKey: .sites)) ?? user.sites
         extraSites = rawExtra
         if !rawSites.isEmpty {
             sites = rawSites
-        } else if !site.isEmpty && site != "master" {
-            sites = [site] + rawExtra.filter { $0 != site }
+        } else if !decodedSite.isEmpty && decodedSite != "master" {
+            sites = [decodedSite] + rawExtra.filter { $0 != decodedSite }
         } else {
             sites = rawExtra
         }
