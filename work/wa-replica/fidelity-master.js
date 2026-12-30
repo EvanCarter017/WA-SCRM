@@ -282,6 +282,7 @@
     }
     state.failed = list.status !== 200;
     state.users = accounts.status === 200 ? rows(accounts.body.users) : [];
+    state.availableSites = accounts.status === 200 && Array.isArray(accounts.body.availableSites) ? accounts.body.availableSites : [];
     state.provisioned = !state.failed && list.body.provisioned === true;
     if (sharedRes.status === 200 && sharedRes.body && typeof sharedRes.body === 'object') {
       state.shared = {
@@ -431,7 +432,16 @@
     const slotBtn = !compactActs && state.waSlots.loaded
       ? `<button type="button" class="fid-btn slim" data-master="waSlotsManage" data-id="${esc(entry.siteId)}">${icon('Server')}容器配额</button>`
       : '';
-    const who = `<strong>${esc(names(entry))}${slotPill}</strong><small>${esc(entry.employees.map(e => e.username).join('、'))}</small>`;
+    const boundExtraSites = [...new Set(
+      entry.employees.flatMap(e => {
+        const full = state.users.find(u => u.username === e.username);
+        return Array.isArray(full?.extraSites) ? full.extraSites : [];
+      })
+    )];
+    const multiSitePill = boundExtraSites.length
+      ? ` <span class="ms-slot-pill" title="App 端已逻辑合并子站：${esc([entry.siteId, ...boundExtraSites].join('、'))}（底层独立隔离）">+${boundExtraSites.length}子站</span>`
+      : '';
+    const who = `<strong>${esc(names(entry))}${slotPill}${multiSitePill}</strong><small>${esc(entry.employees.map(e => e.username).join('、'))}</small>`;
     const acts = `<div class="fid-master-acts">${entry.employees.map(e => `<span>${entry.employees.length > 1 ? esc(e.username) + (e.disabled ? '（已停用）' : '') + '：' : ''}${accountActs(e)}</span>`).join('')}</div>`;
     if (entry.workspaceState === 'stopped') {
       return `<tr>
@@ -1132,6 +1142,8 @@
   const PROBLEM = {
     'invalid-username': '登录名需为 3–32 位：小写字母、数字、点、下划线或连字符，并以字母或数字开头。', 'username-taken': '这个登录名已经有人使用。', 'invalid-name': '请填写显示名称（最多 60 个字）。',
     'invalid-password': '密码至少 8 位；留空则生成临时密码。', 'own-account': '不能在这里操作自己的账号。', forbidden: '当前账号不能执行这个操作。', 'unknown-user': '这个账号已不存在，请刷新后再试。',
+    'unknown-site': '包含不存在的子站标识，请刷新后重试。',
+    'limit-reached': '单个账号最多可绑定 20 个附加子站。',
     'version-conflict': '公共资产刚刚在别处被修改，请刷新后再保存。',
     'workspace-full': '工作区数量已达上限，无法再启动新的工作区。停用一位员工可以空出位置。', 'workspace-low-memory': '服务器的可用内存不足，暂时无法启动新的工作区。', 'workspace-busy': '这个工作区正在准备中，请稍后再试。',
     'workspace-exists': '这个登录名对应的工作区已经存在，请换一个登录名。', 'workspace-unavailable': '暂时无法创建或启动工作区，请稍后再试。',
@@ -1146,7 +1158,7 @@
     if (account.username === state.user.username) return '<span class="fid-master-quiet">当前账号</span>';
     if ((account.role || 'agent') !== 'agent' && state.user.role !== 'admin') return '<span class="fid-master-quiet">由管理员管理</span>';
     const id = esc(account.username);
-    return ((account.role || 'agent') === 'agent' ? `<button type="button" class="link" data-master="handover" data-id="${id}">过户交接</button>` : '')
+    return ((account.role || 'agent') === 'agent' ? `<button type="button" class="link" data-master="bindSites" data-id="${id}">多子站绑定</button><button type="button" class="link" data-master="handover" data-id="${id}">过户交接</button>` : '')
       + `<button type="button" class="link" data-master="reset" data-id="${id}">重置密码</button>`
       + (account.disabled ? `<button type="button" class="link" data-master="enable" data-id="${id}">启用</button>` : `<button type="button" class="link" data-master="disable" data-id="${id}">停用封存</button>`)
       + ((account.role || 'agent') !== 'agent' || state.provisioned ? `<button type="button" class="link danger" data-master="remove" data-id="${id}">彻底销毁</button>` : '');
@@ -1241,6 +1253,53 @@
     if (answer.status !== 200) return createForm(problemText(answer, values.role), values);
     const made = answer.body.user;
     showDialog('账号已创建', `<p>登录名：<strong>${esc(made.username)}</strong>（${esc(made.name)}，${ROLE[made.role] || ''}）</p>${answer.body.password ? secretHTML(answer.body.password) : '<p class="fid-master-quiet">请使用刚才填写的密码登录。</p>'}${made.role === 'agent' ? `<p id="master-workspace" data-id="${esc(made.username)}" role="status">${esc(workspaceText('starting'))}</p>` : ''}`, DONE);
+    load();
+  }
+  function bindSitesForm(username, problem = '') {
+    const acc = state.users.find(u => u.username === username);
+    if (!acc || acc.role !== 'agent') return say('仅支持为员工账号配置多子站绑定。');
+    const primary = String(acc.site || '').trim().toLowerCase();
+    const curExtra = new Set(Array.isArray(acc.extraSites) ? acc.extraSites.map(s => String(s).toLowerCase()) : []);
+    const allCandidates = [...new Set([
+      ...(Array.isArray(state.availableSites) ? state.availableSites : []),
+      ...state.sites.map(s => s.siteId),
+      ...state.users.map(u => u.site).filter(Boolean),
+    ].map(s => String(s || '').trim().toLowerCase()).filter(s => s && s !== primary && s !== 'master'))].sort();
+
+    const rowsHtml = allCandidates.length
+      ? allCandidates.map(sid => {
+          const siteInfo = state.sites.find(s => s.siteId === sid);
+          const ownerLabel = siteInfo ? names(siteInfo) : (state.users.find(u => u.site === sid)?.name || sid);
+          const waCount = siteInfo ? `${siteInfo.waOnline || 0}/${siteInfo.waTotal || 0} 号在线` : '独立子站';
+          const checked = curExtra.has(sid) ? ' checked' : '';
+          return `<label class="ms-slot-row" style="cursor:pointer;gap:10px;">
+            <span class="ms-slot-row-left" style="gap:8px;">
+              <input type="checkbox" name="extraSites" value="${esc(sid)}"${checked}>
+              <strong>${esc(ownerLabel)}</strong>
+              <code>${esc(sid)}</code>
+            </span>
+            <span class="fid-master-quiet">${esc(waCount)}</span>
+          </label>`;
+        }).join('')
+      : '<p class="fid-master-quiet">暂无其他可绑定的独立子站（先新建其他子站后即可勾选合并）。</p>';
+
+    showDialog(`多子站逻辑合并绑定 · ${acc.name}（${acc.username}）`, `<form id="master-bind-sites" class="fid-master-form" data-id="${esc(acc.username)}" novalidate>
+      <p>勾选的子站将在该客服的 iOS App 内<strong>逻辑合并</strong>为统一收件箱、实时推送与 V2 客户档案，同时各子站容器、OpenWA 号码与数据库在底层保持 <strong>100% 物理隔离</strong>。</p>
+      <p class="fid-master-quiet">主子站（固定归属）：<code>${esc(primary || '—')}</code> · 当前合计绑定 <strong>${1 + curExtra.size}</strong> 个子站</p>
+      <div class="ms-slot-list" style="max-height:280px;overflow:auto;">${rowsHtml}</div>
+      <p class="fid-master-tip">标签与会话分组以主子站为统一口径；停用被绑定的独立子站原登录账号不会关闭其工作区容器。</p>
+      <p class="fid-master-problem" role="alert" ${problem ? '' : 'hidden'}>${esc(problem)}</p>
+    </form>`, '<button type="button" class="fid-btn" data-master="close">取消</button><button type="submit" form="master-bind-sites" class="fid-btn blue">保存绑定</button>');
+  }
+  async function saveBindSites(form) {
+    const username = form.dataset.id;
+    const extraSites = [...form.querySelectorAll('input[name="extraSites"]:checked')].map(el => el.value);
+    for (const button of $('#dialog').querySelectorAll('button')) button.disabled = true;
+    const answer = await post('/api/auth/users/sites', { username, extraSites });
+    if (answer.status !== 200) return bindSitesForm(username, problemText(answer));
+    closeDialog();
+    const total = (answer.body?.user?.sites || []).length || (1 + extraSites.length);
+    say(`已更新「${label(username)}」的多子站绑定（共 ${total} 个子站，App 刷新即生效）。`);
     load();
   }
   function handoverForm(username, problem = '', values = {}) {
@@ -2807,6 +2866,7 @@
       });
     },
     create: () => createForm(),
+    bindSites: username => bindSitesForm(username),
     handover: username => handoverForm(username),
     waSlotsGlobal: () => waSlotsGlobalDialog(),
     waSlotsManage: async siteId => { await reloadWaSlots(); waSlotsDialog(siteId); },
@@ -3120,6 +3180,7 @@
       event.preventDefault();
       const form = event.target;
       if (form.id === 'master-create') return createAccount(form);
+      if (form.id === 'master-bind-sites') return saveBindSites(form);
       if (form.id === 'master-handover') return handoverAccount(form);
       if (form.id === 'master-remove') return removeAccount(form);
       if (form.id === 'master-shared-persona') {

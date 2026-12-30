@@ -710,11 +710,11 @@ struct MediaGalleryViewer: View {
             let waId = msg.waId.isEmpty ? msg.id : msg.waId
             let mediaAcc = msg.effectiveMediaAccount
             let mediaChat = msg.effectiveMediaChatId
-            let thumbKey = "wa_media_\(mediaAcc)_\(mediaChat)_\(waId)@720"
+            let thumbKey = "\(msg.mediaDiskKeyPrefix)_\(mediaAcc)_\(mediaChat)_\(waId)@720"
             if loadedImagesById[item.id] == nil, let cachedThumb = LocalMediaResolver.cachedImage(forKey: thumbKey) {
                 loadedImagesById[item.id] = cachedThumb
             }
-            let diskKey = "wa_media_\(mediaAcc)_\(mediaChat)_\(waId)"
+            let diskKey = "\(msg.mediaDiskKeyPrefix)_\(mediaAcc)_\(mediaChat)_\(waId)"
             let api = appState.api
             do {
                 let cached = try await MediaDiskCache.shared.fetchOrCache(
@@ -722,7 +722,7 @@ struct MediaGalleryViewer: View {
                     fallbackFileName: msg.media?.filename ?? "",
                     fallbackMime: msg.media?.mime ?? ""
                 ) {
-                    try await api.fetchChatMediaWithMeta(account: mediaAcc, chatId: mediaChat, messageId: waId)
+                    try await api.fetchChatMediaWithMeta(account: mediaAcc, chatId: mediaChat, messageId: waId, site: msg.site)
                 }
                 loadedFilesById[item.id] = cached
                 if item.isVideo {

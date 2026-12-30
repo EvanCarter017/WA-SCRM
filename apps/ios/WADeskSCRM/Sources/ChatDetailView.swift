@@ -91,7 +91,7 @@ struct ChatDetailView: View {
 
     private var currentChat: ChatSummary {
         let _ = appState.storeRevision
-        return appState.chatById(chat.chatId) ?? chat
+        return appState.chatById(chat.compositeKey) ?? chat
     }
 
     private var currentHealth: EngagementHealth {
@@ -154,10 +154,12 @@ struct ChatDetailView: View {
                     Spacer()
                     Button("取消拉黑") {
                         let chatId = currentChat.chatId
-                        appState.mockStore.toggleBlocked(chatId: chatId)
+                        let chatKey = currentChat.compositeKey
+                        let targetSite = currentChat.site
+                        appState.mockStore.toggleBlocked(chatId: chatKey)
                         appState.syncFromMockStore()
                         appState.runOnlineSync("取消拉黑") {
-                            try await appState.api.patchCustomer(chatId: chatId, blocked: false)
+                            try await appState.api.patchCustomer(chatId: chatId, blocked: false, site: targetSite)
                         }
                     }
                     .font(.caption.weight(.semibold))
@@ -323,7 +325,7 @@ struct ChatDetailView: View {
                         }
 
                         // 1:1 Desktop Inline AI Ghost Candidate Bubbles (fidelity-ai.js:1368-1465)
-                        if let batch = appState.ghostBatchesByChat[currentChat.chatId] {
+                        if let batch = appState.ghostBatchesByChat[currentChat.compositeKey] {
                             AIGhostCandidatesView(
                                 batch: batch,
                                 personas: appState.mockStore.personas,
@@ -349,7 +351,7 @@ struct ChatDetailView: View {
                                 },
                                 onAIQuickEdit: { idx in runAIGhostQuickEdit(index: idx) },
                                 onSendSelected: { sendSelectedGhostOption() },
-                                onCancel: { appState.ghostBatchesByChat.removeValue(forKey: currentChat.chatId) }
+                                onCancel: { appState.ghostBatchesByChat.removeValue(forKey: currentChat.compositeKey) }
                             )
                             .id("ai_ghost_anchor")
                             .padding(.top, 6)
@@ -396,7 +398,7 @@ struct ChatDetailView: View {
                     }
                 }
                 .onAppear {
-                    if messages.isEmpty, let cached = appState.cachedMessagesState(for: currentChat.chatId), !cached.messages.isEmpty {
+                    if messages.isEmpty, let cached = appState.cachedMessagesState(for: currentChat.compositeKey, site: currentChat.site), !cached.messages.isEmpty {
                         allowAutoLoadOlder = false
                         userDidScrollAway = false
                         messages = cached.messages
@@ -413,7 +415,7 @@ struct ChatDetailView: View {
                         proxy.scrollTo("bottom_anchor", anchor: .bottom)
                     }
                 }
-                .onChange(of: appState.ghostBatchesByChat[currentChat.chatId]?.id) { _, newId in
+                .onChange(of: appState.ghostBatchesByChat[currentChat.compositeKey]?.id) { _, newId in
                     if newId != nil {
                         withAnimation(.easeOut(duration: 0.25)) {
                             proxy.scrollTo("ai_ghost_anchor", anchor: .bottom)
@@ -599,23 +601,25 @@ struct ChatDetailView: View {
                         Divider()
                         Button { showArchiveSnapshotSheet = true } label: { Label("移入聊天记录", systemImage: "tray.and.arrow.down") }
                         Button {
-                            appState.toggleStar(chatId: currentChat.chatId)
+                            appState.toggleStar(chatId: currentChat.compositeKey)
                         } label: {
                             Label(currentChat.star ? "取消特别关注" : "设为特别关注", systemImage: currentChat.star ? "heart.slash" : "heart")
                         }
                         Button {
-                            appState.toggleArchived(chatId: currentChat.chatId)
+                            appState.toggleArchived(chatId: currentChat.compositeKey)
                             appState.showToast(currentChat.archived ? "已归档聊天" : "已取消归档")
                         } label: {
                             Label(currentChat.archived ? "取消归档" : "归档聊天", systemImage: "archivebox")
                         }
                         Button(role: .destructive) {
                             let chatId = currentChat.chatId
+                            let chatKey = currentChat.compositeKey
+                            let targetSite = currentChat.site
                             let nextBlocked = !currentChat.blocked
-                            appState.mockStore.toggleBlocked(chatId: chatId)
+                            appState.mockStore.toggleBlocked(chatId: chatKey)
                             appState.syncFromMockStore()
                             appState.runOnlineSync("拉黑状态") {
-                                try await appState.api.patchCustomer(chatId: chatId, blocked: nextBlocked)
+                                try await appState.api.patchCustomer(chatId: chatId, blocked: nextBlocked, site: targetSite)
                             }
                         } label: {
                             Label(currentChat.blocked ? "取消拉黑" : "拉黑联系人", systemImage: "hand.raised")
@@ -630,22 +634,24 @@ struct ChatDetailView: View {
         }
         .task {
             await loadMessages(force: false)
-            appState.markChatRead(chatId: currentChat.chatId)
-            if let prefill = appState.pendingComposerDraftByChat.removeValue(forKey: currentChat.chatId), !prefill.isEmpty {
+            appState.markChatRead(chatId: currentChat.compositeKey)
+            if let prefill = appState.pendingComposerDraftByChat.removeValue(forKey: currentChat.compositeKey)
+                ?? appState.pendingComposerDraftByChat.removeValue(forKey: currentChat.chatId),
+               !prefill.isEmpty {
                 draftText = prefill
                 outboundPreview = nil
                 appState.showToast("已带入内容至输入框，确认后发送")
             }
             consumePendingPosterMediaIfNeeded()
         }
-        .onChange(of: appState.pendingPosterPhotoByChat[currentChat.chatId]?.id) { _, _ in
+        .onChange(of: appState.pendingPosterPhotoByChat[currentChat.compositeKey]?.id ?? appState.pendingPosterPhotoByChat[currentChat.chatId]?.id) { _, _ in
             consumePendingPosterMediaIfNeeded()
         }
-        .onChange(of: appState.chatSyncSignal(for: currentChat.chatId)) { _, _ in
+        .onChange(of: appState.chatSyncSignal(for: currentChat.compositeKey)) { _, _ in
             Task {
                 await loadMessages(force: true)
                 if currentChat.unread > 0 {
-                    appState.markChatRead(chatId: currentChat.chatId)
+                    appState.markChatRead(chatId: currentChat.compositeKey)
                 }
             }
         }
@@ -653,7 +659,7 @@ struct ChatDetailView: View {
             Task {
                 await loadMessages(force: true)
                 if currentChat.unread > 0 {
-                    appState.markChatRead(chatId: currentChat.chatId)
+                    appState.markChatRead(chatId: currentChat.compositeKey)
                 }
             }
         }
@@ -678,10 +684,10 @@ struct ChatDetailView: View {
             GroupInfoSheet(chat: currentChat)
         }
         .sheet(isPresented: $showAssignGroups) {
-            AssignCustomerGroupsSheet(chatIds: [currentChat.chatId], isManageOnly: false)
+            AssignCustomerGroupsSheet(chatIds: [currentChat.compositeKey], isManageOnly: false)
         }
         .sheet(isPresented: $showAssignTags) {
-            AssignCustomerTagsSheet(chatIds: [currentChat.chatId])
+            AssignCustomerTagsSheet(chatIds: [currentChat.compositeKey])
         }
         .sheet(isPresented: $showAIAssistantSheet) {
             AIAssistantCommandSheet(
@@ -955,7 +961,17 @@ struct ChatDetailView: View {
     }
 
     private var subtitleLine: String {
+        let accPrefix: String? = {
+            guard appState.isMultiSiteSession || appState.waAccounts.count > 1 else { return nil }
+            if let acc = appState.waAccounts.first(where: { $0.accountKey == currentChat.accountKey }) {
+                return appState.isMultiSiteSession && !currentChat.site.isEmpty
+                    ? "[\(currentChat.site)] \(acc.displayLabel)"
+                    : acc.displayLabel
+            }
+            return appState.isMultiSiteSession && !currentChat.site.isEmpty ? "[\(currentChat.site)]" : nil
+        }()
         let parts = [
+            accPrefix,
             currentChat.phone,
             currentChat.source.isEmpty ? nil : currentChat.source,
             targetLanguage.map { "译为\($0)" } ?? "发原文",
@@ -1009,11 +1025,13 @@ struct ChatDetailView: View {
                             let tmr = Calendar.current.date(byAdding: .day, value: 1, to: Date()) ?? Date().addingTimeInterval(86400)
                             let dueIso = DesktopDateHelper.isoString(tmr)
                             let chatId = currentChat.chatId
+                            let chatKey = currentChat.compositeKey
+                            let targetSite = currentChat.site
                             let taskId = next.id
-                            appState.mockStore.snoozeFollowup(chatId: chatId, dueIso: dueIso, title: next.title)
+                            appState.mockStore.snoozeFollowup(chatId: chatKey, dueIso: dueIso, title: next.title)
                             appState.syncFromMockStore()
                             appState.runOnlineSync("顺延跟进", refreshWorkspace: true) {
-                                try await appState.api.patchCustomer(chatId: chatId, postponeTaskId: taskId, postponeDue: dueIso)
+                                try await appState.api.patchCustomer(chatId: chatId, postponeTaskId: taskId, postponeDue: dueIso, site: targetSite)
                             }
                             appState.showToast("已顺延至明天")
                         } label: {
@@ -1064,10 +1082,12 @@ struct ChatDetailView: View {
                     if h.awaitingReply || h.recontact {
                         Button {
                             let chatId = currentChat.chatId
-                            appState.mockStore.acknowledgeNoReplyNeeded(chatId: chatId)
+                            let chatKey = currentChat.compositeKey
+                            let targetSite = currentChat.site
+                            appState.mockStore.acknowledgeNoReplyNeeded(chatId: chatKey)
                             appState.syncFromMockStore()
                             appState.runOnlineSync("标记无需回复", refreshWorkspace: true) {
-                                try await appState.api.patchCustomer(chatId: chatId, ackRecontact: true)
+                                try await appState.api.patchCustomer(chatId: chatId, ackRecontact: true, site: targetSite)
                             }
                             appState.showToast("已标为「无需回复」，客户下次来信自动恢复提醒")
                         } label: {
@@ -1343,12 +1363,14 @@ struct ChatDetailView: View {
                         ForEach(DesktopBusinessCatalog.customerLanguages, id: \.id) { lang in
                             Button {
                                 let chatId = currentChat.chatId
+                                let chatKey = currentChat.compositeKey
+                                let targetSite = currentChat.site
                                 let langId = lang.id
-                                appState.mockStore.updateChatProfile(chatId: chatId, language: langId)
+                                appState.mockStore.updateChatProfile(chatId: chatKey, language: langId)
                                 appState.syncFromMockStore()
                                 outboundPreview = nil
                                 appState.runOnlineSync("客户翻译语种") {
-                                    try await appState.api.patchCustomer(chatId: chatId, language: langId)
+                                    try await appState.api.patchCustomer(chatId: chatId, language: langId, site: targetSite)
                                 }
                             } label: {
                                 Label(lang.label, systemImage: currentChat.language == lang.id ? "checkmark" : "globe")
@@ -1589,6 +1611,7 @@ struct ChatDetailView: View {
         errorText = nil
         let replyTarget = quotedMessage
         // Desktop rule: any active send auto-cancels open AI ghost candidates!
+        appState.ghostBatchesByChat.removeValue(forKey: currentChat.compositeKey)
         appState.ghostBatchesByChat.removeValue(forKey: currentChat.chatId)
         defer { isSending = false }
 
@@ -1597,7 +1620,8 @@ struct ChatDetailView: View {
                 account: currentChat.account,
                 to: currentChat.chatId,
                 text: clean,
-                quotedMessageId: replyTarget?.waId.isEmpty == false ? replyTarget?.waId : replyTarget?.id
+                quotedMessageId: replyTarget?.waId.isEmpty == false ? replyTarget?.waId : replyTarget?.id,
+                site: currentChat.site
             )
             draftText = ""
             outboundPreview = nil
@@ -1632,7 +1656,8 @@ struct ChatDetailView: View {
             sending: false,
             hasNewInbound: false
         )
-        appState.ghostBatchesByChat[currentChat.chatId] = loadingBatch
+        let chatKey = currentChat.compositeKey
+        appState.ghostBatchesByChat[chatKey] = loadingBatch
 
         Task {
             do {
@@ -1648,9 +1673,9 @@ struct ChatDetailView: View {
                     targetLanguage: lang,
                     persona: personaText,
                     context: ctx,
-                    notes: appState.mockStore.customerProfile(for: currentChat.chatId)?.notes ?? ""
+                    notes: appState.mockStore.customerProfile(for: chatKey)?.notes ?? ""
                 )
-                appState.ghostBatchesByChat[currentChat.chatId] = AIGhostBatch(
+                appState.ghostBatchesByChat[chatKey] = AIGhostBatch(
                     id: UUID(),
                     chatId: currentChat.chatId,
                     loading: false,
@@ -1677,13 +1702,15 @@ struct ChatDetailView: View {
     }
 
     private func regenerateGhost(personaId: String) {
-        guard let batch = appState.ghostBatchesByChat[currentChat.chatId] else { return }
-        let rep = appState.mockStore.repNamesByAccount[currentChat.account] ?? ""
+        guard let batch = appState.ghostBatchesByChat[currentChat.compositeKey] else { return }
+        let rep = appState.mockStore.repNamesByAccount[currentChat.accountKey]
+            ?? appState.mockStore.repNamesByAccount[currentChat.account]
+            ?? ""
         launchAIGhostGeneration(instruction: batch.instruction, personaId: personaId, repName: rep)
     }
 
     private func runAIGhostQuickEdit(index: Int) {
-        guard let batch = appState.ghostBatchesByChat[currentChat.chatId], index < batch.options.count else { return }
+        guard let batch = appState.ghostBatchesByChat[currentChat.compositeKey], index < batch.options.count else { return }
         let currentOpt = batch.options[index]
         let how = currentOpt.editHow.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !how.isEmpty else { return }
@@ -1693,7 +1720,7 @@ struct ChatDetailView: View {
             .filter { !$0.isHandoffDivider && $0.status != "revoked" }
             .suffix(12)
             .map { ["from": $0.side == "out" ? "me" : "customer", "text": String($0.text.prefix(300))] }
-        let notes = appState.mockStore.customerProfile(for: currentChat.chatId)?.notes ?? ""
+        let notes = appState.mockStore.customerProfile(for: currentChat.compositeKey)?.notes ?? ""
         updateGhostBatch { $0.editPending = true }
         Task {
             do {
@@ -1724,7 +1751,7 @@ struct ChatDetailView: View {
     }
 
     private func sendSelectedGhostOption() {
-        guard let batch = appState.ghostBatchesByChat[currentChat.chatId],
+        guard let batch = appState.ghostBatchesByChat[currentChat.compositeKey],
               batch.selectedIndex < batch.options.count else { return }
         let chosen = batch.options[batch.selectedIndex]
         Task {
@@ -1736,9 +1763,9 @@ struct ChatDetailView: View {
     }
 
     private func updateGhostBatch(_ mutate: (inout AIGhostBatch) -> Void) {
-        guard var batch = appState.ghostBatchesByChat[currentChat.chatId] else { return }
+        guard var batch = appState.ghostBatchesByChat[currentChat.compositeKey] else { return }
         mutate(&batch)
-        appState.ghostBatchesByChat[currentChat.chatId] = batch
+        appState.ghostBatchesByChat[currentChat.compositeKey] = batch
     }
 
     // MARK: - Other Message Actions
@@ -1787,7 +1814,9 @@ struct ChatDetailView: View {
 
     private func loadMessages(force: Bool = true) async {
         let chatId = currentChat.chatId
-        let cached = appState.cachedMessagesState(for: chatId)
+        let chatKey = currentChat.compositeKey
+        let targetSite = currentChat.site
+        let cached = appState.cachedMessagesState(for: chatKey, site: targetSite)
 
         // 1. Instant 0ms L1/L2 cache display (never blank out or show spinner if cached messages exist!)
         if messages.isEmpty, let cached, !cached.messages.isEmpty {
@@ -1809,7 +1838,7 @@ struct ChatDetailView: View {
         }
         defer { isLoading = false }
         do {
-            let res = try await appState.api.fetchMessages(chatId: chatId, limit: 60)
+            let res = try await appState.api.fetchMessages(chatId: chatId, limit: 60, site: targetSite)
             let merged = WorkspaceSnapshotCache.mergeLatestMessages(
                 cached: messages.isEmpty ? (cached?.messages ?? []) : messages,
                 freshLatest: res.messages
@@ -1824,11 +1853,12 @@ struct ChatDetailView: View {
             errorText = nil
 
             appState.storeChatMessages(
-                chatId: chatId,
+                chatId: chatKey,
+                site: targetSite,
                 messages: merged,
                 hasMore: mergedHasMore,
                 nextCursor: nextCur,
-                syncedEventSeq: max(appState.lastEventSeq, res.lastEventSeq),
+                syncedEventSeq: max(appState.cursorsBySite[targetSite] ?? appState.lastEventSeq, res.lastEventSeq),
                 lastKnownMessageAt: max(currentChat.lastMessageAt, res.chat.lastMessageAt)
             )
         } catch {
@@ -1848,8 +1878,9 @@ struct ChatDetailView: View {
         isLoadingOlder = true
         defer { isLoadingOlder = false }
         let anchorId = messages.first?.id
+        let targetSite = currentChat.site
         do {
-            let res = try await appState.api.fetchMessages(chatId: currentChat.chatId, limit: 60, before: beforeTs)
+            let res = try await appState.api.fetchMessages(chatId: currentChat.chatId, limit: 60, before: beforeTs, site: targetSite)
             guard !res.messages.isEmpty else {
                 hasMoreHistory = false
                 olderCursor = nil
@@ -1862,11 +1893,12 @@ struct ChatDetailView: View {
             olderCursor = res.hasMore ? (res.nextCursor ?? res.messages.first(where: { $0.timestampMs > 0 })?.timestampMs) : nil
 
             appState.storeChatMessages(
-                chatId: currentChat.chatId,
+                chatId: currentChat.compositeKey,
+                site: targetSite,
                 messages: merged,
                 hasMore: hasMoreHistory,
                 nextCursor: olderCursor,
-                syncedEventSeq: max(appState.lastEventSeq, res.lastEventSeq),
+                syncedEventSeq: max(appState.cursorsBySite[targetSite] ?? appState.lastEventSeq, res.lastEventSeq),
                 lastKnownMessageAt: currentChat.lastMessageAt
             )
         } catch {
@@ -1904,7 +1936,8 @@ struct ChatDetailView: View {
     }
 
     private func consumePendingPosterMediaIfNeeded() {
-        guard let pending = appState.pendingPosterPhotoByChat.removeValue(forKey: currentChat.chatId) else { return }
+        guard let pending = appState.pendingPosterPhotoByChat.removeValue(forKey: currentChat.compositeKey)
+            ?? appState.pendingPosterPhotoByChat.removeValue(forKey: currentChat.chatId) else { return }
         stagePosterPhotoIntoPreview(data: pending.data, filename: pending.filename)
     }
 
@@ -1959,6 +1992,7 @@ struct ChatDetailView: View {
     private func uploadPendingMediaItem(_ item: PendingOutgoingMediaItem) async {
         let acc = currentChat.account
         let cid = currentChat.chatId
+        let targetSite = currentChat.site
         let api = appState.api
         do {
             switch item.payload {
@@ -1975,7 +2009,8 @@ struct ChatDetailView: View {
                     fileName: prepared.fileName,
                     mimeType: prepared.mimeType,
                     bytes: prepared.data,
-                    caption: item.caption
+                    caption: item.caption,
+                    site: targetSite
                 )
 
             case let .video(url, _, _, fileName):
@@ -1986,7 +2021,8 @@ struct ChatDetailView: View {
                     fileName: prepared.fileName,
                     mimeType: prepared.mimeType,
                     bytes: prepared.data,
-                    caption: item.caption
+                    caption: item.caption,
+                    site: targetSite
                 )
 
             case let .document(url, fileName, _, mimeType):
@@ -2001,11 +2037,12 @@ struct ChatDetailView: View {
                     fileName: fileName,
                     mimeType: mimeType,
                     bytes: data,
-                    caption: item.caption
+                    caption: item.caption,
+                    site: targetSite
                 )
 
             case let .material(mat):
-                try await api.sendMaterial(account: acc, to: cid, materialId: mat.id, caption: item.caption)
+                try await api.sendMaterial(account: acc, to: cid, materialId: mat.id, caption: item.caption, site: targetSite)
             }
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
             pendingOutgoingMedia.removeAll { $0.id == item.id }
@@ -2022,7 +2059,8 @@ struct ChatDetailView: View {
         let waId = msg.waId.isEmpty ? msg.id : msg.waId
         let mediaAcc = msg.effectiveMediaAccount
         let mediaChat = msg.effectiveMediaChatId
-        let diskKey = "wa_media_\(mediaAcc)_\(mediaChat)_\(waId)"
+        let msgSite = msg.site.isEmpty ? currentChat.site : msg.site
+        let diskKey = "\(msg.mediaDiskKeyPrefix)_\(mediaAcc)_\(mediaChat)_\(waId)"
         let api = appState.api
         Task {
             do {
@@ -2031,7 +2069,7 @@ struct ChatDetailView: View {
                     fallbackFileName: msg.media?.filename ?? "",
                     fallbackMime: msg.media?.mime ?? ""
                 ) {
-                    try await api.fetchChatMediaWithMeta(account: mediaAcc, chatId: mediaChat, messageId: waId)
+                    try await api.fetchChatMediaWithMeta(account: mediaAcc, chatId: mediaChat, messageId: waId, site: msgSite)
                 }
                 let result: PhotoLibrarySaver.SaveResult
                 if kind == "video" {
@@ -2059,7 +2097,8 @@ struct ChatDetailView: View {
         let waId = msg.waId.isEmpty ? msg.id : msg.waId
         let mediaAcc = msg.effectiveMediaAccount
         let mediaChat = msg.effectiveMediaChatId
-        let diskKey = "wa_media_\(mediaAcc)_\(mediaChat)_\(waId)"
+        let msgSite = msg.site.isEmpty ? currentChat.site : msg.site
+        let diskKey = "\(msg.mediaDiskKeyPrefix)_\(mediaAcc)_\(mediaChat)_\(waId)"
         let api = appState.api
         Task {
             do {
@@ -2068,7 +2107,7 @@ struct ChatDetailView: View {
                     fallbackFileName: msg.media?.filename ?? "",
                     fallbackMime: msg.media?.mime ?? ""
                 ) {
-                    try await api.fetchChatMediaWithMeta(account: mediaAcc, chatId: mediaChat, messageId: waId)
+                    try await api.fetchChatMediaWithMeta(account: mediaAcc, chatId: mediaChat, messageId: waId, site: msgSite)
                 }
                 let shareable = await MediaDiskCache.shared.exportShareableCopy(of: cached, displayName: msg.media?.filename ?? cached.fileName)
                 sharePresentation = MediaFilePresentation(url: shareable)
@@ -2085,9 +2124,11 @@ struct ChatDetailView: View {
             return
         }
         let cid = currentChat.chatId
-        let prev = appState.mockStore.customerProfile(for: cid)?.notes ?? ""
+        let chatKey = currentChat.compositeKey
+        let targetSite = currentChat.site
+        let prev = appState.mockStore.customerProfile(for: chatKey)?.notes ?? ""
         let nextNotes = prev.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? snippet : "\(prev)\n\(snippet)"
-        appState.mockStore.updateChatProfile(chatId: cid, notes: nextNotes)
+        appState.mockStore.updateChatProfile(chatId: chatKey, notes: nextNotes)
         appState.syncFromMockStore()
         let summary = snippet.count > 40 ? "\(snippet.prefix(40))…" : snippet
         appState.runOnlineSync("添加到客户备注") {
@@ -2095,15 +2136,17 @@ struct ChatDetailView: View {
                 chatId: cid,
                 notes: nextNotes,
                 activityText: "将消息加入客户备注：\(summary)",
-                activityCategory: "profile"
+                activityCategory: "profile",
+                site: targetSite
             )
         }
         appState.showToast("已将文字添加到客户备注")
     }
 
     private func react(to msg: ChatMessage, emoji: String) {
+        let targetSite = currentChat.site
         Task {
-            try? await appState.api.sendReaction(account: currentChat.account, chatId: currentChat.chatId, messageId: msg.waId.isEmpty ? msg.id : msg.waId, emoji: emoji)
+            try? await appState.api.sendReaction(account: currentChat.account, chatId: currentChat.chatId, messageId: msg.waId.isEmpty ? msg.id : msg.waId, emoji: emoji, site: targetSite)
             await loadMessages()
         }
     }
@@ -2114,9 +2157,10 @@ struct ChatDetailView: View {
             appState.showToast("旧号历史记录仅支持本地操作，不支持星标")
             return
         }
+        let targetSite = currentChat.site
         Task {
             for m in liveTargets {
-                try? await appState.api.setMessageStarred(account: currentChat.account, chatId: currentChat.chatId, messageId: m.waId.isEmpty ? m.id : m.waId, starred: !m.starred)
+                try? await appState.api.setMessageStarred(account: currentChat.account, chatId: currentChat.chatId, messageId: m.waId.isEmpty ? m.id : m.waId, starred: !m.starred, site: targetSite)
             }
             appState.showToast("已更新星标消息")
             await loadMessages()
@@ -2124,10 +2168,11 @@ struct ChatDetailView: View {
     }
 
     private func transcribe(_ msg: ChatMessage) {
+        let msgSite = msg.site.isEmpty ? currentChat.site : msg.site
         Task {
             let mediaAcc = msg.effectiveMediaAccount
             let mediaChat = msg.effectiveMediaChatId
-            if let txt = try? await appState.api.transcribeVoice(account: mediaAcc, chatId: mediaChat, messageId: msg.waId.isEmpty ? msg.id : msg.waId),
+            if let txt = try? await appState.api.transcribeVoice(account: mediaAcc, chatId: mediaChat, messageId: msg.waId.isEmpty ? msg.id : msg.waId, site: msgSite),
                let idx = messages.firstIndex(where: { $0.id == msg.id }) {
                 messages[idx].text = txt
             }
@@ -2149,9 +2194,41 @@ struct ChatDetailView: View {
             appState.showToast("旧号历史记录仅支持本地操作，不支持转发")
             return
         }
+        let originSite = currentChat.site
+        var sameSiteRawIds: [String] = []
+        var crossSiteTargets: [ChatSummary] = []
+        for tid in targetIds {
+            if let dest = appState.chatById(tid) {
+                if dest.site == originSite || originSite.isEmpty || dest.site.isEmpty {
+                    sameSiteRawIds.append(dest.chatId)
+                } else {
+                    crossSiteTargets.append(dest)
+                }
+            } else {
+                sameSiteRawIds.append(ChatSummary.splitCompositeKey(tid).chatId)
+            }
+        }
         Task {
             for m in liveTargets {
-                try? await appState.api.forwardMessage(account: currentChat.account, fromChat: currentChat.chatId, toChats: targetIds, messageId: m.waId.isEmpty ? m.id : m.waId)
+                if !sameSiteRawIds.isEmpty {
+                    try? await appState.api.forwardMessage(
+                        account: currentChat.account,
+                        fromChat: currentChat.chatId,
+                        toChats: sameSiteRawIds,
+                        messageId: m.waId.isEmpty ? m.id : m.waId,
+                        site: originSite
+                    )
+                }
+                if !crossSiteTargets.isEmpty, !m.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    for dest in crossSiteTargets {
+                        try? await appState.api.sendMessage(
+                            account: dest.account,
+                            to: dest.chatId,
+                            text: m.text,
+                            site: dest.site
+                        )
+                    }
+                }
             }
             appState.showToast("已转发至 \(targetIds.count) 个会话")
             await appState.refreshAllChats()
@@ -2160,8 +2237,9 @@ struct ChatDetailView: View {
 
     private func saveEditedMessage(_ msg: ChatMessage, newText: String) {
         guard !msg.isLegacy(in: currentChat) else { return }
+        let targetSite = currentChat.site
         Task {
-            try? await appState.api.editMessage(account: currentChat.account, chatId: currentChat.chatId, messageId: msg.waId.isEmpty ? msg.id : msg.waId, text: newText)
+            try? await appState.api.editMessage(account: currentChat.account, chatId: currentChat.chatId, messageId: msg.waId.isEmpty ? msg.id : msg.waId, text: newText, site: targetSite)
             await loadMessages()
         }
     }
@@ -2172,23 +2250,25 @@ struct ChatDetailView: View {
         let liveTargets = targets.filter { !$0.isLegacy(in: currentChat) }
         let localOnlyIds = Set((everyone ? legacyTargets : targets).map(\.id))
         let chatId = currentChat.chatId
+        let chatKey = currentChat.compositeKey
+        let targetSite = currentChat.site
 
         // Optimistically remove locally-deleted messages immediately so UI responds cleanly
         if !localOnlyIds.isEmpty {
             messages.removeAll { localOnlyIds.contains($0.id) }
-            appState.mockStore.removeLocalMessages(chatId: chatId, ids: localOnlyIds)
+            appState.mockStore.removeLocalMessages(chatId: chatKey, ids: localOnlyIds)
             appState.syncFromMockStore()
         }
 
         Task {
             for m in liveTargets {
-                try? await appState.api.deleteMessage(account: currentChat.account, chatId: chatId, messageId: m.waId.isEmpty ? m.id : m.waId, everyone: everyone)
+                try? await appState.api.deleteMessage(account: currentChat.account, chatId: chatId, messageId: m.waId.isEmpty ? m.id : m.waId, everyone: everyone, site: targetSite)
             }
             let persistDeleteIds = (everyone ? legacyTargets : targets).flatMap { m in
                 m.waId.isEmpty ? [m.id] : [m.id, m.waId]
             }
             if !persistDeleteIds.isEmpty {
-                try? await appState.api.patchCustomer(chatId: chatId, deleteMessageIds: persistDeleteIds)
+                try? await appState.api.patchCustomer(chatId: chatId, deleteMessageIds: persistDeleteIds, site: targetSite)
             }
             if !legacyTargets.isEmpty && liveTargets.isEmpty {
                 appState.showToast("已删除旧号本地历史记录")

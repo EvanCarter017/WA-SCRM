@@ -158,6 +158,10 @@ public actor MobileAPIClient {
         return response
     }
 
+    public func fetchMe() async throws -> MobileAuthMeResponse {
+        try await request(method: "GET", path: "/api/mobile/auth/me", authenticated: true, timeout: 12)
+    }
+
     public func logout(deviceToken: String?) async {
         struct Payload: Encodable { let deviceToken: String? }
         struct OkResp: Decodable { let ok: Bool }
@@ -250,9 +254,9 @@ public actor MobileAPIClient {
         )
     }
 
-    // MARK: - Chats, Messages & SSE Stream
+    // MARK: - Chats, Messages & SSE Stream (Single-Site & Multi-Site Master Aggregation)
 
-    public func fetchChats(tab: String = "all", query: String = "", limit: Int = 500, timeout: TimeInterval = 25) async throws -> ChatListResponse {
+    public func fetchChats(tab: String = "all", query: String = "", limit: Int = 500, site: String? = nil, timeout: TimeInterval = 25) async throws -> ChatListResponse {
         var items = [
             URLQueryItem(name: "tab", value: tab),
             URLQueryItem(name: "limit", value: String(limit)),
@@ -260,19 +264,48 @@ public actor MobileAPIClient {
         if !query.isEmpty {
             items.append(URLQueryItem(name: "q", value: query))
         }
-        return try await request(method: "GET", path: "/api/mobile/chats", query: items, authenticated: true, timeout: timeout)
+        return try await request(method: "GET", path: "/api/mobile/chats", query: items, authenticated: true, siteOverride: site, timeout: timeout)
     }
 
-    public func fetchMessages(chatId: String, limit: Int = 60, before: Int64? = nil) async throws -> ChatMessagesResponse {
+    public func fetchMultiChats(tab: String = "all", query: String = "", limit: Int = 800, siteFilter: String? = nil, timeout: TimeInterval = 25) async throws -> ChatListResponse {
+        var items = [
+            URLQueryItem(name: "tab", value: tab),
+            URLQueryItem(name: "limit", value: String(limit)),
+        ]
+        if !query.isEmpty {
+            items.append(URLQueryItem(name: "q", value: query))
+        }
+        if let sf = siteFilter, !sf.isEmpty {
+            items.append(URLQueryItem(name: "site", value: sf))
+        }
+        return try await request(method: "GET", path: "/api/mobile/multi/chats", query: items, authenticated: true, timeout: timeout)
+    }
+
+    public func fetchMessages(chatId: String, limit: Int = 60, before: Int64? = nil, site: String? = nil) async throws -> ChatMessagesResponse {
         var items = [URLQueryItem(name: "limit", value: String(limit))]
         if let before {
             items.append(URLQueryItem(name: "before", value: String(before)))
         }
         let encoded = chatId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? chatId
-        return try await request(method: "GET", path: "/api/mobile/chats/\(encoded)/messages", query: items, authenticated: true)
+        let raw: ChatMessagesResponse = try await request(
+            method: "GET",
+            path: "/api/mobile/chats/\(encoded)/messages",
+            query: items,
+            authenticated: true,
+            siteOverride: site
+        )
+        let effectiveSite = (site?.isEmpty == false ? site! : (!raw.chat.site.isEmpty ? raw.chat.site : (self.siteId ?? "")))
+        guard !effectiveSite.isEmpty else { return raw }
+        return ChatMessagesResponse(
+            chat: raw.chat.withSite(effectiveSite),
+            messages: raw.messages.map { $0.withSite(effectiveSite) },
+            hasMore: raw.hasMore,
+            nextCursor: raw.nextCursor,
+            lastEventSeq: raw.lastEventSeq
+        )
     }
 
-    public func streamEvents(after seq: Int) -> AsyncThrowingStream<MobileSSEEvent, Error> {
+    public func streamEvents(after seq: Int, site: String? = nil) -> AsyncThrowingStream<MobileSSEEvent, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
@@ -283,6 +316,7 @@ public actor MobileAPIClient {
                         bodyData: nil,
                         authenticated: true,
                         accept: "text/event-stream",
+                        siteOverride: site,
                         timeout: 55
                     )
                     let (bytes, response) = try await session.bytes(for: req)
@@ -305,15 +339,63 @@ public actor MobileAPIClient {
         }
     }
 
-    // MARK: - WhatsApp Actions (reusing /api/wa/* endpoints)
+    public func streamMultiEvents(cursorsBySite: [String: Int]) -> AsyncThrowingStream<MobileSSEEvent, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    var query: [URLQueryItem] = []
+                    if !cursorsBySite.isEmpty {
+                        let pairs = cursorsBySite
+                            .sorted { $0.key < $1.key }
+                            .map { "\($0.key):\($0.value)" }
+                            .joined(separator: ",")
+                        query.append(URLQueryItem(name: "cursors", value: pairs))
+                    }
+                    let req = try buildURLRequest(
+                        method: "GET",
+                        path: "/api/mobile/multi/stream",
+                        query: query,
+                        bodyData: nil,
+                        authenticated: true,
+                        accept: "text/event-stream",
+                        timeout: 55
+                    )
+                    let (bytes, response) = try await session.bytes(for: req)
+                    guard let http = response as? HTTPURLResponse, (200 ..< 300).contains(http.statusCode) else {
+                        throw MobileAPIError.httpStatus((response as? HTTPURLResponse)?.statusCode ?? 0, "多子站实时连接失败")
+                    }
+                    var parser = SSEFrameParser()
+                    for try await byte in bytes {
+                        if Task.isCancelled { break }
+                        if let ev = parser.feed(byte) {
+                            continuation.yield(ev)
+                        }
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
 
-    public func fetchWAStatus() async throws -> [WAAccountStatus] {
+    // MARK: - WhatsApp Actions (reusing /api/wa/* endpoints, routed per owning sub-site)
+
+    public func fetchWAStatus(site: String? = nil) async throws -> [WAAccountStatus] {
         struct RawStatus: Decodable { let accounts: [WAAccountStatus]? }
-        let res: RawStatus = try await request(method: "GET", path: "/api/wa/status", authenticated: true)
+        let res: RawStatus = try await request(method: "GET", path: "/api/wa/status", authenticated: true, siteOverride: site)
+        let effSite = (site?.isEmpty == false ? site! : (self.siteId ?? ""))
+        return (res.accounts ?? []).map { effSite.isEmpty ? $0 : $0.withSite(effSite) }
+    }
+
+    public func fetchMultiWAStatus(timeout: TimeInterval = 18) async throws -> [WAAccountStatus] {
+        struct RawMultiStatus: Decodable { let accounts: [WAAccountStatus]? }
+        let res: RawMultiStatus = try await request(method: "GET", path: "/api/mobile/multi/wa-status", authenticated: true, timeout: timeout)
         return res.accounts ?? []
     }
 
-    public func sendMessage(account: String, to chatId: String, text: String, quotedMessageId: String? = nil, requestId: String? = nil) async throws {
+    public func sendMessage(account: String, to chatId: String, text: String, quotedMessageId: String? = nil, requestId: String? = nil, site: String? = nil) async throws {
         struct Payload: Encodable {
             let account: String
             let to: String
@@ -332,72 +414,73 @@ public actor MobileAPIClient {
                 requestId: requestId ?? "ios_\(UUID().uuidString.lowercased())",
                 quotedMessageId: quotedMessageId?.isEmpty == false ? quotedMessageId : nil
             ),
-            authenticated: true
+            authenticated: true,
+            siteOverride: site
         )
     }
 
-    public func markRead(account: String, chatId: String, unread: Bool) async throws {
+    public func markRead(account: String, chatId: String, unread: Bool, site: String? = nil) async throws {
         struct Payload: Encodable { let account: String; let chat: String; let unread: Bool }
         struct AnyResp: Decodable {}
-        let _: AnyResp = try await request(method: "POST", path: "/api/wa/read", body: Payload(account: account, chat: chatId, unread: unread), authenticated: true)
+        let _: AnyResp = try await request(method: "POST", path: "/api/wa/read", body: Payload(account: account, chat: chatId, unread: unread), authenticated: true, siteOverride: site)
     }
 
-    public func setPinned(account: String, chatId: String, pinned: Bool) async throws {
+    public func setPinned(account: String, chatId: String, pinned: Bool, site: String? = nil) async throws {
         struct Payload: Encodable { let account: String; let chat: String; let pinned: Bool }
         struct AnyResp: Decodable {}
-        let _: AnyResp = try await request(method: "POST", path: "/api/wa/pin", body: Payload(account: account, chat: chatId, pinned: pinned), authenticated: true)
+        let _: AnyResp = try await request(method: "POST", path: "/api/wa/pin", body: Payload(account: account, chat: chatId, pinned: pinned), authenticated: true, siteOverride: site)
     }
 
-    public func setMuted(account: String, chatId: String, muted: Bool) async throws {
+    public func setMuted(account: String, chatId: String, muted: Bool, site: String? = nil) async throws {
         struct Payload: Encodable { let account: String; let chat: String; let muted: Bool }
         struct AnyResp: Decodable {}
-        let _: AnyResp = try await request(method: "POST", path: "/api/wa/mute", body: Payload(account: account, chat: chatId, muted: muted), authenticated: true)
+        let _: AnyResp = try await request(method: "POST", path: "/api/wa/mute", body: Payload(account: account, chat: chatId, muted: muted), authenticated: true, siteOverride: site)
     }
 
-    public func setArchived(account: String, chatId: String, archived: Bool) async throws {
+    public func setArchived(account: String, chatId: String, archived: Bool, site: String? = nil) async throws {
         struct Payload: Encodable { let account: String; let chat: String; let archive: Bool }
         struct AnyResp: Decodable {}
-        let _: AnyResp = try await request(method: "POST", path: "/api/wa/archive", body: Payload(account: account, chat: chatId, archive: archived), authenticated: true)
+        let _: AnyResp = try await request(method: "POST", path: "/api/wa/archive", body: Payload(account: account, chat: chatId, archive: archived), authenticated: true, siteOverride: site)
     }
 
-    public func setMessageStarred(account: String, chatId: String, messageId: String, starred: Bool) async throws {
+    public func setMessageStarred(account: String, chatId: String, messageId: String, starred: Bool, site: String? = nil) async throws {
         struct Payload: Encodable { let account: String; let chat: String; let id: String; let star: Bool }
         struct AnyResp: Decodable {}
-        let _: AnyResp = try await request(method: "POST", path: "/api/wa/message/star", body: Payload(account: account, chat: chatId, id: messageId, star: starred), authenticated: true)
+        let _: AnyResp = try await request(method: "POST", path: "/api/wa/message/star", body: Payload(account: account, chat: chatId, id: messageId, star: starred), authenticated: true, siteOverride: site)
     }
 
-    public func sendReaction(account: String, chatId: String, messageId: String, emoji: String) async throws {
+    public func sendReaction(account: String, chatId: String, messageId: String, emoji: String, site: String? = nil) async throws {
         struct Payload: Encodable { let account: String; let chat: String; let id: String; let emoji: String }
         struct AnyResp: Decodable {}
-        let _: AnyResp = try await request(method: "POST", path: "/api/wa/react", body: Payload(account: account, chat: chatId, id: messageId, emoji: emoji), authenticated: true)
+        let _: AnyResp = try await request(method: "POST", path: "/api/wa/react", body: Payload(account: account, chat: chatId, id: messageId, emoji: emoji), authenticated: true, siteOverride: site)
     }
 
-    public func forwardMessage(account: String, fromChat: String, toChats: [String], messageId: String) async throws {
+    public func forwardMessage(account: String, fromChat: String, toChats: [String], messageId: String, site: String? = nil) async throws {
         struct Payload: Encodable { let account: String; let fromChat: String; let toChats: [String]; let id: String }
         struct AnyResp: Decodable {}
-        let _: AnyResp = try await request(method: "POST", path: "/api/wa/forward", body: Payload(account: account, fromChat: fromChat, toChats: toChats, id: messageId), authenticated: true)
+        let _: AnyResp = try await request(method: "POST", path: "/api/wa/forward", body: Payload(account: account, fromChat: fromChat, toChats: toChats, id: messageId), authenticated: true, siteOverride: site)
     }
 
-    public func editMessage(account: String, chatId: String, messageId: String, text: String) async throws {
+    public func editMessage(account: String, chatId: String, messageId: String, text: String, site: String? = nil) async throws {
         struct Payload: Encodable { let account: String; let chat: String; let id: String; let text: String }
         struct AnyResp: Decodable {}
-        let _: AnyResp = try await request(method: "POST", path: "/api/wa/message/edit", body: Payload(account: account, chat: chatId, id: messageId, text: text), authenticated: true)
+        let _: AnyResp = try await request(method: "POST", path: "/api/wa/message/edit", body: Payload(account: account, chat: chatId, id: messageId, text: text), authenticated: true, siteOverride: site)
     }
 
-    public func deleteMessage(account: String, chatId: String, messageId: String, everyone: Bool = true) async throws {
+    public func deleteMessage(account: String, chatId: String, messageId: String, everyone: Bool = true, site: String? = nil) async throws {
         struct Payload: Encodable { let account: String; let chat: String; let id: String; let everyone: Bool }
         struct AnyResp: Decodable {}
-        let _: AnyResp = try await request(method: "POST", path: "/api/wa/message/delete", body: Payload(account: account, chat: chatId, id: messageId, everyone: everyone), authenticated: true)
+        let _: AnyResp = try await request(method: "POST", path: "/api/wa/message/delete", body: Payload(account: account, chat: chatId, id: messageId, everyone: everyone), authenticated: true, siteOverride: site)
     }
 
-    public func transcribeVoice(account: String, chatId: String, messageId: String) async throws -> String {
+    public func transcribeVoice(account: String, chatId: String, messageId: String, site: String? = nil) async throws -> String {
         struct Payload: Encodable { let account: String; let chat: String; let id: String }
         struct Resp: Decodable { let text: String }
-        let res: Resp = try await request(method: "POST", path: "/api/wa/transcribe", body: Payload(account: account, chat: chatId, id: messageId), authenticated: true)
+        let res: Resp = try await request(method: "POST", path: "/api/wa/transcribe", body: Payload(account: account, chat: chatId, id: messageId), authenticated: true, siteOverride: site)
         return res.text
     }
 
-    public func checkNumber(account: String, number: String) async throws -> NumberCheckResult {
+    public func checkNumber(account: String, number: String, site: String? = nil) async throws -> NumberCheckResult {
         struct Payload: Encodable { let account: String; let number: String }
         struct Resp: Decodable {
             let exists: Bool?
@@ -411,7 +494,7 @@ public actor MobileAPIClient {
         }
         let digits = number.filter(\.isNumber)
         let e164 = digits.isEmpty ? number : digits
-        let res: Resp = try await request(method: "POST", path: "/api/wa/check-number", body: Payload(account: account, number: e164), authenticated: true)
+        let res: Resp = try await request(method: "POST", path: "/api/wa/check-number", body: Payload(account: account, number: e164), authenticated: true, siteOverride: site)
         let isReg = res.exists ?? res.registered ?? false
         let jid = (res.whatsappId?.isEmpty == false ? res.whatsappId! : nil)
             ?? (res.chatId?.isEmpty == false ? res.chatId! : nil)
@@ -426,7 +509,7 @@ public actor MobileAPIClient {
         )
     }
 
-    public func fetchGroupInfo(account: String, chatId: String, refresh: Bool = false) async throws -> GroupInfoDetail {
+    public func fetchGroupInfo(account: String, chatId: String, refresh: Bool = false, site: String? = nil) async throws -> GroupInfoDetail {
         struct RawParticipant: Decodable {
             let id: String?
             let phone: String?
@@ -450,7 +533,8 @@ public actor MobileAPIClient {
                 URLQueryItem(name: "chat", value: chatId),
                 URLQueryItem(name: "refresh", value: refresh ? "1" : "0"),
             ],
-            authenticated: true
+            authenticated: true,
+            siteOverride: site
         )
         let members = (res.participants ?? []).enumerated().map { idx, p in
             let role = p.role ?? (p.isSuperAdmin == true ? "superadmin" : (p.isAdmin == true ? "admin" : "member"))
@@ -553,7 +637,7 @@ public actor MobileAPIClient {
 
     // MARK: - Authenticated Binary Fetch (Avatars & Media)
 
-    public func fetchBinary(path: String) async throws -> Data {
+    public func fetchBinary(path: String, site: String? = nil) async throws -> Data {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw MobileAPIError.invalidURL }
         let url: URL
@@ -571,8 +655,9 @@ public actor MobileAPIClient {
         if let token = authToken {
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
-        if let site = siteId, !site.isEmpty {
-            req.setValue(site, forHTTPHeaderField: "X-SCRM-Site")
+        let targetSite = (site?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) ? site : siteId
+        if let targetSite, !targetSite.isEmpty {
+            req.setValue(targetSite, forHTTPHeaderField: "X-SCRM-Site")
         }
         let (data, response) = try await session.data(for: req)
         guard let http = response as? HTTPURLResponse, (200 ..< 300).contains(http.statusCode) else {
@@ -583,7 +668,7 @@ public actor MobileAPIClient {
 
     // MARK: - Customer Card & Closed-Loop Follow-ups
 
-    public func fetchCustomerCard(chatId: String) async throws -> (notes: String, engagement: String, tasks: [FollowupTask]) {
+    public func fetchCustomerCard(chatId: String, site: String? = nil) async throws -> (notes: String, engagement: String, tasks: [FollowupTask]) {
         struct CustBody: Decodable {
             let notes: String?
             let engagement: String?
@@ -593,7 +678,7 @@ public actor MobileAPIClient {
             let tasks: [FollowupTask]
         }
         let encoded = chatId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? chatId
-        let res: Resp = try await request(method: "GET", path: "/api/mobile/customers/\(encoded)", authenticated: true)
+        let res: Resp = try await request(method: "GET", path: "/api/mobile/customers/\(encoded)", authenticated: true, siteOverride: site)
         return (res.customer.notes ?? "", res.customer.engagement ?? "open", res.tasks)
     }
 
@@ -670,7 +755,10 @@ public actor MobileAPIClient {
         orderOp: PatchOrderOp? = nil,
         activityText: String? = nil,
         activityCategory: String? = nil,
-        deleteMessageIds: [String]? = nil
+        deleteMessageIds: [String]? = nil,
+        ensureTags: [CustomerTagDef]? = nil,
+        ensureChatGroups: [ChatGroupDef]? = nil,
+        site: String? = nil
     ) async throws {
         struct Payload: Encodable {
             let name: String?
@@ -703,6 +791,8 @@ public actor MobileAPIClient {
             let activityText: String?
             let activityCategory: String?
             let deleteMessageIds: [String]?
+            let ensureTags: [CustomerTagDef]?
+            let ensureChatGroups: [ChatGroupDef]?
         }
         struct AnyResp: Decodable {}
         let encoded = chatId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? chatId
@@ -722,9 +812,12 @@ public actor MobileAPIClient {
                 closeEngagement: closeEngagement, reopenEngagement: reopenEngagement,
                 ackRecontact: ackRecontact, orderOp: orderOp,
                 activityText: activityText, activityCategory: activityCategory,
-                deleteMessageIds: deleteMessageIds
+                deleteMessageIds: deleteMessageIds,
+                ensureTags: ensureTags,
+                ensureChatGroups: ensureChatGroups
             ),
-            authenticated: true
+            authenticated: true,
+            siteOverride: site
         )
     }
 
@@ -736,7 +829,8 @@ public actor MobileAPIClient {
         language: String,
         country: String,
         notes: String,
-        waChat: String? = nil
+        waChat: String? = nil,
+        site: String? = nil
     ) async throws {
         struct Payload: Encodable {
             let phone: String
@@ -757,12 +851,15 @@ public actor MobileAPIClient {
                 language: language, country: country, notes: notes,
                 waChat: waChat?.isEmpty == false ? waChat : nil
             ),
-            authenticated: true
+            authenticated: true,
+            siteOverride: site
         )
     }
 
     public struct MobileWorkspaceMeta: Decodable, Sendable {
         public let site: String
+        public let primarySite: String
+        public let sites: [String]
         public let docVersion: Int
         public let accounts: [WAAccountStatus]
         public let tags: [CustomerTagDef]
@@ -775,16 +872,19 @@ public actor MobileAPIClient {
         public let personas: [AIPersonaItem]
         public let defaultPersonaId: String
         public let repNamesByAccount: [String: String]
+        public let siteStatuses: [MultiSiteHealthStatus]
 
         enum CodingKeys: String, CodingKey {
-            case site, docVersion, accounts, tags, chatGroups
+            case site, primarySite, sites, docVersion, accounts, tags, chatGroups
             case tasksByCustomer, ordersByCustomer, activitiesByCustomer
-            case notesByChat, countryByChat, personas, defaultPersonaId, repNamesByAccount
+            case notesByChat, countryByChat, personas, defaultPersonaId, repNamesByAccount, siteStatuses
         }
 
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             site = (try? c.decodeIfPresent(String.self, forKey: .site)) ?? ""
+            primarySite = (try? c.decodeIfPresent(String.self, forKey: .primarySite)) ?? site
+            sites = (try? c.decodeIfPresent([String].self, forKey: .sites)) ?? (site.isEmpty ? [] : [site])
             docVersion = (try? c.decodeIfPresent(Int.self, forKey: .docVersion)) ?? 0
             accounts = (try? c.decodeIfPresent([WAAccountStatus].self, forKey: .accounts)) ?? []
             tags = (try? c.decodeIfPresent([CustomerTagDef].self, forKey: .tags)) ?? []
@@ -797,6 +897,7 @@ public actor MobileAPIClient {
             personas = (try? c.decodeIfPresent([AIPersonaItem].self, forKey: .personas)) ?? []
             defaultPersonaId = (try? c.decodeIfPresent(String.self, forKey: .defaultPersonaId)) ?? ""
             repNamesByAccount = (try? c.decodeIfPresent([String: String].self, forKey: .repNamesByAccount)) ?? [:]
+            siteStatuses = (try? c.decodeIfPresent([MultiSiteHealthStatus].self, forKey: .siteStatuses)) ?? []
         }
     }
 
@@ -828,8 +929,12 @@ public actor MobileAPIClient {
         }
     }
 
-    public func fetchWorkspaceMeta() async throws -> MobileWorkspaceMeta {
-        try await request(method: "GET", path: "/api/mobile/workspace", authenticated: true)
+    public func fetchWorkspaceMeta(site: String? = nil) async throws -> MobileWorkspaceMeta {
+        try await request(method: "GET", path: "/api/mobile/workspace", authenticated: true, siteOverride: site)
+    }
+
+    public func fetchMultiWorkspaceMeta(timeout: TimeInterval = 25) async throws -> MobileWorkspaceMeta {
+        try await request(method: "GET", path: "/api/mobile/multi/workspace", authenticated: true, timeout: timeout)
     }
 
     public func fetchSharedAssets() async throws -> SharedWorkspacePayload {
@@ -847,12 +952,15 @@ public actor MobileAPIClient {
         deleteChatGroupId: String? = nil,
         repAccount: String? = nil,
         repName: String? = nil,
-        defaultPersonaId: String? = nil
+        defaultPersonaId: String? = nil,
+        site: String? = nil,
+        multiSiteSync: Bool = false
     ) async throws {
         struct TagCreate: Encodable { let id: String?; let name: String; let color: String }
         struct GroupCreate: Encodable { let id: String?; let name: String; let color: String }
         struct RepSet: Encodable { let account: String; let repName: String }
         struct Payload: Encodable {
+            let site: String?
             let createTag: TagCreate?
             let deleteTagId: String?
             let createChatGroup: GroupCreate?
@@ -864,10 +972,12 @@ public actor MobileAPIClient {
         let tagObj = createTagName.map { TagCreate(id: createTagId, name: $0, color: createTagColor ?? "blue") }
         let grpObj = createChatGroupName.map { GroupCreate(id: createChatGroupId, name: $0, color: createChatGroupColor ?? "blue") }
         let repObj = repAccount.map { RepSet(account: $0, repName: repName ?? "") }
+        let route = multiSiteSync ? "/api/mobile/multi/workspace/meta" : "/api/mobile/workspace/meta"
         let _: AnyResp = try await request(
             method: "POST",
-            path: "/api/mobile/workspace/meta",
+            path: route,
             body: Payload(
+                site: site?.isEmpty == false ? site : nil,
                 createTag: tagObj,
                 deleteTagId: deleteTagId,
                 createChatGroup: grpObj,
@@ -875,7 +985,8 @@ public actor MobileAPIClient {
                 setRepName: repObj,
                 defaultPersonaId: defaultPersonaId
             ),
-            authenticated: true
+            authenticated: true,
+            siteOverride: multiSiteSync ? nil : site
         )
     }
 
@@ -886,7 +997,8 @@ public actor MobileAPIClient {
         mimeType: String,
         bytes: Data,
         caption: String,
-        requestId: String = "mobf_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16))"
+        requestId: String = "mobf_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16))",
+        site: String? = nil
     ) async throws {
         struct Meta: Encodable {
             let account: String
@@ -899,7 +1011,7 @@ public actor MobileAPIClient {
         var body = try JSONEncoder().encode(Meta(account: account, to: chatId, requestId: requestId, name: fileName, type: mimeType, caption: caption))
         body.append(0x0A)
         body.append(bytes)
-        var req = try buildURLRequest(method: "POST", path: "/api/wa/send-file", bodyData: body, authenticated: true, timeout: 90)
+        var req = try buildURLRequest(method: "POST", path: "/api/wa/send-file", bodyData: body, authenticated: true, siteOverride: site, timeout: 90)
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         let (data, response) = try await session.data(for: req)
         guard let http = response as? HTTPURLResponse else { throw MobileAPIError.httpStatus(0, "网络异常") }
@@ -914,7 +1026,8 @@ public actor MobileAPIClient {
         to chatId: String,
         materialId: String,
         caption: String,
-        requestId: String = "mobm_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16))"
+        requestId: String = "mobm_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16))",
+        site: String? = nil
     ) async throws {
         struct Payload: Encodable {
             let account: String
@@ -928,7 +1041,8 @@ public actor MobileAPIClient {
             method: "POST",
             path: "/api/wa/send-material",
             body: Payload(account: account, to: chatId, requestId: requestId, materialId: materialId, caption: caption),
-            authenticated: true
+            authenticated: true,
+            siteOverride: site
         )
     }
 
@@ -938,11 +1052,11 @@ public actor MobileAPIClient {
         public let suggestedFilename: String
     }
 
-    public func fetchChatMedia(account: String, chatId: String, messageId: String) async throws -> Data {
-        try await fetchChatMediaWithMeta(account: account, chatId: chatId, messageId: messageId).data
+    public func fetchChatMedia(account: String, chatId: String, messageId: String, site: String? = nil) async throws -> Data {
+        try await fetchChatMediaWithMeta(account: account, chatId: chatId, messageId: messageId, site: site).data
     }
 
-    public func fetchChatMediaWithMeta(account: String, chatId: String, messageId: String) async throws -> DownloadedMediaPayload {
+    public func fetchChatMediaWithMeta(account: String, chatId: String, messageId: String, site: String? = nil) async throws -> DownloadedMediaPayload {
         let req = try buildURLRequest(
             method: "GET",
             path: "/api/wa/media",
@@ -953,6 +1067,7 @@ public actor MobileAPIClient {
             ],
             authenticated: true,
             accept: "*/*",
+            siteOverride: site,
             timeout: 60
         )
         let (data, response) = try await session.data(for: req)
@@ -1755,6 +1870,7 @@ public actor MobileAPIClient {
         bodyData: Data? = nil,
         authenticated: Bool = true,
         accept: String = "application/json",
+        siteOverride: String? = nil,
         timeout: TimeInterval = 25
     ) throws -> URLRequest {
         var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
@@ -1772,8 +1888,9 @@ public actor MobileAPIClient {
         if authenticated, let token = authToken {
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
-        if let site = siteId, !site.isEmpty {
-            req.setValue(site, forHTTPHeaderField: "X-SCRM-Site")
+        let targetSite = (siteOverride?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) ? siteOverride : siteId
+        if let targetSite, !targetSite.isEmpty {
+            req.setValue(targetSite, forHTTPHeaderField: "X-SCRM-Site")
         }
         if let bodyData {
             req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
@@ -1787,9 +1904,10 @@ public actor MobileAPIClient {
         path: String,
         query: [URLQueryItem] = [],
         authenticated: Bool = true,
+        siteOverride: String? = nil,
         timeout: TimeInterval = 25
     ) async throws -> T {
-        let req = try buildURLRequest(method: method, path: path, query: query, bodyData: nil, authenticated: authenticated, timeout: timeout)
+        let req = try buildURLRequest(method: method, path: path, query: query, bodyData: nil, authenticated: authenticated, siteOverride: siteOverride, timeout: timeout)
         return try await execute(req)
     }
 
@@ -1798,10 +1916,11 @@ public actor MobileAPIClient {
         path: String,
         query: [URLQueryItem] = [],
         body: B,
-        authenticated: Bool = true
+        authenticated: Bool = true,
+        siteOverride: String? = nil
     ) async throws -> T {
         let encoded = try JSONEncoder().encode(body)
-        let req = try buildURLRequest(method: method, path: path, query: query, bodyData: encoded, authenticated: authenticated)
+        let req = try buildURLRequest(method: method, path: path, query: query, bodyData: encoded, authenticated: authenticated, siteOverride: siteOverride)
         return try await execute(req)
     }
 

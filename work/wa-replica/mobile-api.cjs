@@ -2,10 +2,13 @@
 // Thin projection over existing WA-SCRM auth.db, site doc (SQLite or PG16 Live Docs), OpenWA event store, and APNs.
 // Keeps PC Web contracts untouched and enforces the same sub-site ownership and PII masking rules.
 const fs = require('node:fs');
+const http = require('node:http');
+const https = require('node:https');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const piiGuard = require('./pii-guard.cjs');
 const avatarVault = require('./crm-avatar-vault.cjs');
+const { userAllowedSites, userCanAccessSite } = require('./site-auth.cjs');
 const { syncSiteCustomers, getAgentTodaySalesSummaryFromDir } = require('./crm-hub-sync-bridge.cjs');
 const { present: presentWaEvent } = require('./openwa-link.cjs');
 
@@ -297,8 +300,14 @@ function normalizeMessage(m, fallbackChatId = '', fallbackAccount = '', accountM
   };
 }
 
-function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, now = () => Date.now() }) {
+function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, now = () => Date.now(), subsiteBaseUrl = null }) {
   const sseClients = new Set();
+
+  function resolveSubsiteOrigin(targetSite) {
+    if (typeof subsiteBaseUrl === 'function') return String(subsiteBaseUrl(targetSite) || '').replace(/\/+$/, '');
+    if (typeof subsiteBaseUrl === 'string' && subsiteBaseUrl.trim()) return subsiteBaseUrl.trim().replace(/\/+$/, '');
+    return `http://wa-scrm-site-${targetSite}:8080`;
+  }
 
   function requireAgent(req) {
     if (!site) throw problem('not-enabled');
@@ -306,9 +315,318 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
     if (!user) throw problem('not-signed-in');
     if (user.mustChangePassword) throw problem('password-change-required');
     if (user.role === 'tech') throw problem('forbidden');
-    if (user.role === 'agent' && user.site !== siteId) throw problem('forbidden');
+    if (user.role === 'agent' && !userCanAccessSite(user, siteId)) throw problem('forbidden');
     if (user.role !== 'agent' && siteId === 'master') throw problem('forbidden');
     return user;
+  }
+
+  function requireMultiUser(req) {
+    if (!site) throw problem('not-enabled');
+    const user = site.authenticate(req);
+    if (!user) throw problem('not-signed-in');
+    if (user.mustChangePassword) throw problem('password-change-required');
+    if (user.role === 'tech') throw problem('forbidden');
+    return user;
+  }
+
+  function resolveMultiTargetSites(user, requestedSite = '') {
+    const cleanReq = String(requestedSite || '').trim().toLowerCase();
+    if (user.role === 'agent') {
+      const allowed = userAllowedSites(user);
+      if (cleanReq) {
+        if (!allowed.includes(cleanReq)) throw problem('forbidden');
+        return [cleanReq];
+      }
+      return allowed;
+    }
+    // Admin / Supervisor: allow explicit ?site= or all active agent sub-sites (capped at 16)
+    const allAgentSites = [];
+    for (const u of (site?.auth?.listUsers?.() || [])) {
+      if (!u || u.disabled || u.role !== 'agent') continue;
+      for (const s of userAllowedSites(u)) {
+        if (!allAgentSites.includes(s)) allAgentSites.push(s);
+      }
+    }
+    if (cleanReq) {
+      if (!allAgentSites.includes(cleanReq)) throw problem('not-found');
+      return [cleanReq];
+    }
+    return allAgentSites.slice(0, 16);
+  }
+
+  async function runBounded(items, concurrency, fn) {
+    const list = Array.isArray(items) ? items : [];
+    const results = new Array(list.length);
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(Math.max(1, concurrency), list.length || 1) }, async () => {
+      while (cursor < list.length) {
+        const idx = cursor++;
+        results[idx] = await fn(list[idx], idx);
+      }
+    });
+    await Promise.all(workers);
+    return results;
+  }
+
+  function fetchSubsiteJson(targetSite, pathAndQuery, { method = 'GET', token = '', body = null, timeoutMs = 10000 } = {}) {
+    return new Promise(resolve => {
+      const origin = resolveSubsiteOrigin(targetSite);
+      let url;
+      try {
+        url = new URL(pathAndQuery, origin);
+      } catch {
+        return resolve({ ok: false, status: 0, error: 'invalid-upstream-url' });
+      }
+      const mod = url.protocol === 'https:' ? https : http;
+      const payload = body !== null && body !== undefined ? Buffer.from(JSON.stringify(body), 'utf8') : null;
+      const headers = {
+        Accept: 'application/json',
+        'X-SCRM-Site': targetSite,
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...(payload ? { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': String(payload.length) } : {}),
+      };
+      const req = mod.request(url, { method, headers }, res => {
+        const chunks = [];
+        res.on('data', c => chunks.push(c));
+        res.on('end', () => {
+          const raw = Buffer.concat(chunks).toString('utf8');
+          let parsed = null;
+          try { parsed = raw ? JSON.parse(raw) : {}; } catch {}
+          if (res.statusCode >= 200 && res.statusCode < 300 && parsed !== null) {
+            resolve({ ok: true, status: res.statusCode, data: parsed });
+          } else {
+            resolve({ ok: false, status: res.statusCode || 0, error: String(parsed?.error || parsed?.message || `http-${res.statusCode || 0}`), data: parsed });
+          }
+        });
+      });
+      req.setTimeout(timeoutMs, () => {
+        req.destroy(new Error('timeout'));
+      });
+      req.on('error', err => {
+        resolve({ ok: false, status: 0, error: err?.code || err?.message || 'unreachable' });
+      });
+      if (payload) req.write(payload);
+      req.end();
+    });
+  }
+
+  function mergeCanonicalTags(perSiteLists) {
+    const out = [];
+    const seenIds = new Set();
+    const seenPrivNames = new Set();
+    for (const list of perSiteLists) {
+      for (const t of (Array.isArray(list) ? list : [])) {
+        if (!t || !t.id) continue;
+        const tid = String(t.id);
+        const lowName = String(t.name || '').trim().toLowerCase();
+        if (seenIds.has(tid)) continue;
+        if (!t.shared && lowName && seenPrivNames.has(lowName)) continue;
+        seenIds.add(tid);
+        if (!t.shared && lowName) seenPrivNames.add(lowName);
+        out.push(t);
+      }
+    }
+    return out;
+  }
+
+  function mergeCanonicalChatGroups(perSiteLists) {
+    const out = [];
+    const seenIds = new Set();
+    const seenNames = new Set();
+    for (const list of perSiteLists) {
+      for (const g of (Array.isArray(list) ? list : [])) {
+        if (!g || !g.id) continue;
+        const gid = String(g.id);
+        const lowName = String(g.name || '').trim().toLowerCase();
+        if (seenIds.has(gid) || (lowName && seenNames.has(lowName))) continue;
+        seenIds.add(gid);
+        if (lowName) seenNames.add(lowName);
+        out.push(g);
+      }
+    }
+    return out;
+  }
+
+  async function handleMultiSseStream(req, res, url) {
+    const user = requireMultiUser(req);
+    const token = extractBearer(req);
+    const targetSites = resolveMultiTargetSites(user, url.searchParams.get('site') || '');
+    if (!targetSites.length) throw problem('not-found');
+
+    const cursorBySite = {};
+    const rawCursors = String(url.searchParams.get('cursors') || '').trim();
+    if (rawCursors) {
+      if (rawCursors.startsWith('{')) {
+        try {
+          const parsed = JSON.parse(rawCursors);
+          if (parsed && typeof parsed === 'object') {
+            for (const [k, v] of Object.entries(parsed)) {
+              const n = Number.parseInt(String(v), 10);
+              if (Number.isFinite(n) && n >= 0) cursorBySite[String(k).toLowerCase()] = n;
+            }
+          }
+        } catch {}
+      } else {
+        for (const pair of rawCursors.split(',')) {
+          const idx = pair.indexOf(':');
+          if (idx <= 0) continue;
+          const sid = pair.slice(0, idx).trim().toLowerCase();
+          const n = Number.parseInt(pair.slice(idx + 1).trim(), 10);
+          if (sid && Number.isFinite(n) && n >= 0) cursorBySite[sid] = n;
+        }
+      }
+    }
+
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+      ...SEC_HEADERS,
+    });
+    const writeEvent = (eventName, payload) => {
+      if (res.writableEnded || res.destroyed) return;
+      res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
+    };
+    writeEvent('ready', { sites: targetSites, cursors: cursorBySite, serverTime: new Date(now()).toISOString() });
+
+    let closed = false;
+    const activeReqs = new Map();
+    const retryTimers = new Map();
+
+    function connectSite(sid, attempt = 0) {
+      if (closed) return;
+      const origin = resolveSubsiteOrigin(sid);
+      const after = cursorBySite[sid];
+      const q = Number.isInteger(after) && after >= 0 ? `?after=${after}` : '';
+      let upUrl;
+      try {
+        upUrl = new URL(`/api/mobile/stream${q}`, origin);
+      } catch {
+        return;
+      }
+      const mod = upUrl.protocol === 'https:' ? https : http;
+      const upReq = mod.request(upUrl, {
+        method: 'GET',
+        headers: {
+          Accept: 'text/event-stream',
+          'X-SCRM-Site': sid,
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+      }, upRes => {
+        if (closed) {
+          try { upRes.destroy(); } catch {}
+          return;
+        }
+        if (upRes.statusCode !== 200) {
+          upRes.resume();
+          scheduleReconnect(sid, attempt + 1);
+          return;
+        }
+        let buf = '';
+        let curEvent = 'message';
+        let dataLines = [];
+        let okAttempt = 0;
+
+        const flushFrame = () => {
+          if (!dataLines.length) {
+            curEvent = 'message';
+            return;
+          }
+          const rawData = dataLines.join('\n');
+          const evName = curEvent;
+          curEvent = 'message';
+          dataLines = [];
+          try {
+            const obj = JSON.parse(rawData);
+            if (evName === 'ready') {
+              const c = Number(obj?.cursor || 0);
+              if (Number.isFinite(c) && c >= 0) cursorBySite[sid] = Math.max(cursorBySite[sid] || 0, c);
+              writeEvent('site_ready', { site: sid, cursor: cursorBySite[sid] || 0 });
+            } else if (evName === 'wa') {
+              const seq = Number(obj?.seq || 0);
+              if (Number.isFinite(seq) && seq > 0) cursorBySite[sid] = Math.max(cursorBySite[sid] || 0, seq);
+              writeEvent('wa', { ...obj, site: sid });
+            }
+          } catch {}
+        };
+
+        upRes.setEncoding('utf8');
+        upRes.on('data', chunk => {
+          if (closed) return;
+          buf += chunk;
+          let nl;
+          while ((nl = buf.indexOf('\n')) !== -1) {
+            const line = buf.slice(0, nl).replace(/\r$/, '');
+            buf = buf.slice(nl + 1);
+            if (line === '') {
+              flushFrame();
+            } else if (line.startsWith(':')) {
+              // ignore upstream keepalive comments
+            } else if (line.startsWith('event:')) {
+              curEvent = line.slice(6).trim();
+            } else if (line.startsWith('data:')) {
+              let v = line.slice(5);
+              if (v.startsWith(' ')) v = v.slice(1);
+              dataLines.push(v);
+            }
+          }
+        });
+        upRes.on('end', () => {
+          activeReqs.delete(sid);
+          scheduleReconnect(sid, okAttempt);
+        });
+        upRes.on('error', () => {
+          activeReqs.delete(sid);
+          scheduleReconnect(sid, attempt + 1);
+        });
+      });
+
+      upReq.on('error', () => {
+        activeReqs.delete(sid);
+        scheduleReconnect(sid, attempt + 1);
+      });
+      activeReqs.set(sid, upReq);
+      upReq.end();
+    }
+
+    function scheduleReconnect(sid, nextAttempt) {
+      if (closed || retryTimers.has(sid)) return;
+      const delayMs = Math.min(15000, 2500 * Math.pow(1.6, Math.min(nextAttempt, 4)));
+      const t = setTimeout(() => {
+        retryTimers.delete(sid);
+        connectSite(sid, nextAttempt);
+      }, Math.round(delayMs));
+      t.unref?.();
+      retryTimers.set(sid, t);
+    }
+
+    for (const sid of targetSites) connectSite(sid, 0);
+
+    const pingTimer = setInterval(() => {
+      if (res.writableEnded || res.destroyed) return;
+      res.write(`: ping ${now()}\n\n`);
+    }, SSE_PING_MS);
+    pingTimer.unref();
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      clearInterval(pingTimer);
+      for (const t of retryTimers.values()) clearTimeout(t);
+      retryTimers.clear();
+      for (const r of activeReqs.values()) {
+        try { r.destroy(); } catch {}
+      }
+      activeReqs.clear();
+      sseClients.delete(cleanup);
+      if (!res.writableEnded && !res.destroyed) {
+        try { res.end(); } catch {}
+      }
+    };
+    sseClients.add(cleanup);
+    req.on('close', cleanup);
+    res.on('close', cleanup);
   }
 
   function requireSignedInAny(req) {
@@ -589,6 +907,7 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
 
   function summarizeChat(entry) {
     return {
+      site: siteId,
       chatId: entry.chatId,
       customerId: entry.customerId,
       account: entry.account,
@@ -669,7 +988,7 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
               if (vm.bodyMasking && ev.text) ev.text = piiGuard.maskBodyText(ev.text);
               if (vm.bodyMasking && ev.quoted?.body) ev.quoted = { ...ev.quoted, body: piiGuard.maskBodyText(ev.quoted.body) };
             }
-            writeEvent('wa', { seq: row.seq, event: row.name, ...ev });
+            writeEvent('wa', { site: siteId, seq: row.seq, event: row.name, ...ev });
           }
           if (rows.length < 100 && !queued) break;
         }
@@ -710,7 +1029,12 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
       ? new Set(patch.deleteMessageIds.slice(0, 50).map(x => String(x || '').trim()).filter(Boolean))
       : null;
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      const readKeys = wantDeleteMsgs ? ['customers', 'messages', 'tasks', 'activities'] : ['customers', 'tasks', 'activities'];
+      const wantEnsureTags = Array.isArray(patch.ensureTags) && patch.ensureTags.length > 0;
+      const wantEnsureGroups = Array.isArray(patch.ensureChatGroups) && patch.ensureChatGroups.length > 0;
+      const readKeys = ['customers', 'tasks', 'activities'];
+      if (wantDeleteMsgs) readKeys.push('messages');
+      if (wantEnsureTags) readKeys.push('tags', 'tagGroups');
+      if (wantEnsureGroups) readKeys.push('chatGroups');
       const snap = await site.readDocInternal(readKeys);
       const baseVersion = Number(snap?.version || 0);
       const customers = Array.isArray(snap?.data?.customers) ? snap.data.customers : [];
@@ -975,6 +1299,55 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
         const existingActs = Array.isArray(activitiesMap[updated.id]) ? activitiesMap[updated.id] : [];
         setPayload[`activities/${updated.id}`] = [...pendingActivities, ...existingActs].slice(0, 80);
       }
+      if (wantEnsureTags) {
+        const curTags = Array.isArray(snap?.data?.tags) ? [...snap.data.tags] : [];
+        const curTagGroups = Array.isArray(snap?.data?.tagGroups) ? [...snap.data.tagGroups] : [];
+        let tagsDirty = false;
+        let tagGroupsDirty = false;
+        let privGroup = curTagGroups.find(g => g && g.id && (g.scope === 'private' || !g.shared));
+        for (const et of patch.ensureTags.slice(0, 30)) {
+          if (!et || typeof et !== 'object' || et.shared) continue;
+          const etId = String(et.id || '').trim().slice(0, 48);
+          const etName = String(et.name || '').trim().slice(0, 40);
+          if (!etId || !etName) continue;
+          if (curTags.some(t => String(t?.id) === etId)) continue;
+          if (!privGroup) {
+            privGroup = {
+              id: `g_${now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`,
+              name: String(et.groupName || '我的标签').trim().slice(0, 40) || '我的标签',
+              owner: siteId,
+              scope: 'private',
+            };
+            curTagGroups.push(privGroup);
+            tagGroupsDirty = true;
+          }
+          curTags.push({
+            id: etId,
+            name: etName,
+            color: String(et.color || 'blue').slice(0, 20),
+            group: String(privGroup.id),
+            groupName: String(privGroup.name || '我的标签'),
+            shared: false,
+          });
+          tagsDirty = true;
+        }
+        if (tagGroupsDirty) setPayload.tagGroups = curTagGroups;
+        if (tagsDirty) setPayload.tags = curTags;
+      }
+      if (wantEnsureGroups) {
+        const curGroups = Array.isArray(snap?.data?.chatGroups) ? [...snap.data.chatGroups] : [];
+        let groupsDirty = false;
+        for (const eg of patch.ensureChatGroups.slice(0, 20)) {
+          if (!eg || typeof eg !== 'object') continue;
+          const egId = String(eg.id || '').trim().slice(0, 48);
+          const egName = String(eg.name || '').trim().slice(0, 40);
+          if (!egId || !egName) continue;
+          if (curGroups.some(g => String(g?.id) === egId)) continue;
+          curGroups.push({ id: egId, name: egName, color: String(eg.color || 'blue').slice(0, 20) });
+          groupsDirty = true;
+        }
+        if (groupsDirty) setPayload.chatGroups = curGroups;
+      }
 
       try {
         const saved = await site.writeDocInternal({ baseVersion, set: setPayload, by: user.username });
@@ -1143,6 +1516,7 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
     const accounts = rawAccounts
       .filter(a => a && a.id)
       .map(a => ({
+        site: siteId,
         account: String(a.id),
         name: String(a.name || a.number || a.phone || a.id),
         phone: String(a.number || a.phone || ''),
@@ -1438,13 +1812,16 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
           site.auth.signOut(token);
           throw problem('password-change-required');
         }
-        console.log(`mobile login ok user=${user.username} role=${user.role} site=${user.site || '-'}`);
+        const sites = userAllowedSites(user);
+        console.log(`mobile login ok user=${user.username} role=${user.role} site=${user.site || '-'} sites=${sites.length}`);
         return sendJson(res, 200, {
           token,
           tokenType: 'Bearer',
           expiresInSeconds: 30 * 24 * 60 * 60,
           user,
           site: user.site || 'master',
+          sites,
+          extraSites: user.extraSites || [],
           apnsConfigured: Boolean(apnsPush?.isConfigured?.()),
         });
       }
@@ -1465,25 +1842,314 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
       if (pathname === '/api/mobile/auth/me') {
         if (req.method !== 'GET') return sendJson(res, 405, { error: 'method-not-allowed' });
         const user = requireSignedInAny(req);
+        const sites = userAllowedSites(user);
         return sendJson(res, 200, {
           user,
           site: user.site || 'master',
+          sites,
+          extraSites: user.extraSites || [],
           apnsConfigured: Boolean(apnsPush?.isConfigured?.()),
           devices: apnsPush ? apnsPush.listDevicesForUser(user.id) : [],
         });
       }
 
-      // 3. APNs Device Push Token Registration (sub-site scoped)
+      // 2b. Master-side Multi-Sub-Site Aggregation APIs (logical merge over physically isolated sub-sites)
+      if (pathname === '/api/mobile/multi/stream') {
+        if (req.method !== 'GET') return sendJson(res, 405, { error: 'method-not-allowed' });
+        return await handleMultiSseStream(req, res, url);
+      }
+
+      if (pathname === '/api/mobile/multi/chats') {
+        if (req.method !== 'GET') return sendJson(res, 405, { error: 'method-not-allowed' });
+        const user = requireMultiUser(req);
+        const token = extractBearer(req);
+        const tab = String(url.searchParams.get('tab') || 'all').toLowerCase();
+        const q = String(url.searchParams.get('q') || '').trim();
+        const limit = Math.max(1, Math.min(1500, Number(url.searchParams.get('limit') || 500) || 500));
+        const filterSite = String(url.searchParams.get('site') || '').trim().toLowerCase();
+        const targetSites = resolveMultiTargetSites(user, filterSite);
+        const perSiteLimit = Math.min(500, Math.max(200, Math.ceil(limit / Math.max(1, targetSites.length)) + 150));
+        const qs = new URLSearchParams({ tab, limit: String(perSiteLimit), ...(q ? { q } : {}) }).toString();
+
+        const perSite = await runBounded(targetSites, 6, async sid => {
+          const r = await fetchSubsiteJson(sid, `/api/mobile/chats?${qs}`, { token, timeoutMs: 12000 });
+          return { sid, ...r };
+        });
+
+        let directUnreadCount = 0;
+        let groupUnreadCount = 0;
+        let total = 0;
+        let lastEventSeqSum = 0;
+        const allChats = [];
+        const allAccounts = [];
+        const seenAcc = new Set();
+        const tagLists = [];
+        const cursorsBySite = {};
+        const docVersionsBySite = {};
+        const siteStatuses = [];
+
+        for (const item of perSite) {
+          if (!item.ok || !item.data) {
+            siteStatuses.push({ site: item.sid, ok: false, error: item.error || 'unreachable' });
+            continue;
+          }
+          const d = item.data;
+          const seq = Math.max(0, Number(d.lastEventSeq || 0));
+          const dv = Math.max(0, Number(d.docVersion || 0));
+          cursorsBySite[item.sid] = seq;
+          docVersionsBySite[item.sid] = dv;
+          lastEventSeqSum += seq;
+          directUnreadCount += Math.max(0, Number(d.directUnreadCount || 0));
+          groupUnreadCount += Math.max(0, Number(d.groupUnreadCount || 0));
+          total += Math.max(0, Number(d.total || 0));
+          const chatsArr = Array.isArray(d.chats) ? d.chats : [];
+          for (const c of chatsArr) {
+            allChats.push({ ...c, site: c.site || item.sid });
+          }
+          const accArr = Array.isArray(d.accounts) ? d.accounts : [];
+          for (const a of accArr) {
+            const accId = String(a.account || a.id || '');
+            if (!accId) continue;
+            const k = `${item.sid}::${accId}`;
+            if (seenAcc.has(k)) continue;
+            seenAcc.add(k);
+            allAccounts.push({ ...a, site: a.site || item.sid, account: accId });
+          }
+          if (Array.isArray(d.tags)) tagLists.push(d.tags);
+          siteStatuses.push({
+            site: item.sid,
+            ok: true,
+            accountsCount: accArr.length,
+            chatsCount: chatsArr.length,
+            docVersion: dv,
+            lastEventSeq: seq,
+          });
+        }
+
+        allChats.sort((a, b) => {
+          if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+          return (Number(b.lastMessageAt) || 0) - (Number(a.lastMessageAt) || 0);
+        });
+        const mergedChats = allChats.slice(0, limit);
+        const mergedTags = mergeCanonicalTags(tagLists);
+        return sendJson(res, 200, {
+          site: user.site || targetSites[0] || 'master',
+          sites: targetSites,
+          tab,
+          total,
+          directUnreadCount,
+          groupUnreadCount,
+          docVersion: Object.values(docVersionsBySite).reduce((a, b) => a + b, 0),
+          lastEventSeq: lastEventSeqSum,
+          cursorsBySite,
+          docVersionsBySite,
+          accounts: allAccounts,
+          tags: mergedTags,
+          chats: mergedChats,
+          siteStatuses,
+        });
+      }
+
+      if (pathname === '/api/mobile/multi/wa-status') {
+        if (req.method !== 'GET') return sendJson(res, 405, { error: 'method-not-allowed' });
+        const user = requireMultiUser(req);
+        const token = extractBearer(req);
+        const targetSites = resolveMultiTargetSites(user, url.searchParams.get('site') || '');
+        const perSite = await runBounded(targetSites, 6, async sid => {
+          const r = await fetchSubsiteJson(sid, '/api/wa/status', { token, timeoutMs: 10000 });
+          return { sid, ...r };
+        });
+        const accounts = [];
+        const siteStatuses = [];
+        for (const item of perSite) {
+          if (!item.ok || !item.data) {
+            siteStatuses.push({ site: item.sid, ok: false, error: item.error || 'unreachable' });
+            continue;
+          }
+          const list = Array.isArray(item.data.accounts) ? item.data.accounts : [];
+          for (const a of list) {
+            accounts.push({ ...a, site: item.sid });
+          }
+          siteStatuses.push({ site: item.sid, ok: true, accountsCount: list.length });
+        }
+        return sendJson(res, 200, { ok: true, sites: targetSites, accounts, siteStatuses });
+      }
+
+      if (pathname === '/api/mobile/multi/workspace') {
+        if (req.method !== 'GET') return sendJson(res, 405, { error: 'method-not-allowed' });
+        const user = requireMultiUser(req);
+        const token = extractBearer(req);
+        const targetSites = resolveMultiTargetSites(user, url.searchParams.get('site') || '');
+        const perSite = await runBounded(targetSites, 6, async sid => {
+          const r = await fetchSubsiteJson(sid, '/api/mobile/workspace', { token, timeoutMs: 12000 });
+          return { sid, ...r };
+        });
+
+        const primarySite = user.site || targetSites[0] || '';
+        const accounts = [];
+        const tagLists = [];
+        const chatGroupLists = [];
+        const tasksByCustomer = {};
+        const ordersByCustomer = {};
+        const activitiesByCustomer = {};
+        const notesByChat = {};
+        const countryByChat = {};
+        const repNamesByAccount = {};
+        const personas = [];
+        const seenPersonaIds = new Set();
+        let defaultPersonaId = '';
+        let docVersionSum = 0;
+        const siteStatuses = [];
+
+        for (const item of perSite) {
+          if (!item.ok || !item.data) {
+            siteStatuses.push({ site: item.sid, ok: false, error: item.error || 'unreachable' });
+            continue;
+          }
+          const d = item.data;
+          docVersionSum += Math.max(0, Number(d.docVersion || 0));
+          for (const a of (Array.isArray(d.accounts) ? d.accounts : [])) {
+            accounts.push({ ...a, site: a.site || item.sid });
+          }
+          if (Array.isArray(d.tags)) tagLists.push(d.tags);
+          if (Array.isArray(d.chatGroups)) chatGroupLists.push(d.chatGroups);
+          if (item.sid === primarySite && d.defaultPersonaId) defaultPersonaId = String(d.defaultPersonaId);
+          for (const p of (Array.isArray(d.personas) ? d.personas : [])) {
+            if (!p?.id || seenPersonaIds.has(String(p.id))) continue;
+            seenPersonaIds.add(String(p.id));
+            personas.push(p);
+          }
+          for (const [cid, list] of Object.entries(d.tasksByCustomer || {})) {
+            tasksByCustomer[`${item.sid}::${cid}`] = Array.isArray(list) ? list : [];
+          }
+          for (const [cid, list] of Object.entries(d.ordersByCustomer || {})) {
+            ordersByCustomer[`${item.sid}::${cid}`] = Array.isArray(list) ? list : [];
+          }
+          for (const [cid, list] of Object.entries(d.activitiesByCustomer || {})) {
+            activitiesByCustomer[`${item.sid}::${cid}`] = Array.isArray(list) ? list : [];
+          }
+          for (const [ck, val] of Object.entries(d.notesByChat || {})) {
+            notesByChat[`${item.sid}::${ck}`] = String(val || '');
+          }
+          for (const [ck, val] of Object.entries(d.countryByChat || {})) {
+            countryByChat[`${item.sid}::${ck}`] = String(val || '');
+          }
+          for (const [accId, rep] of Object.entries(d.repNamesByAccount || {})) {
+            repNamesByAccount[`${item.sid}::${accId}`] = String(rep || '');
+          }
+          siteStatuses.push({ site: item.sid, ok: true, docVersion: Number(d.docVersion || 0) });
+        }
+
+        return sendJson(res, 200, {
+          site: primarySite || 'master',
+          primarySite,
+          sites: targetSites,
+          docVersion: docVersionSum,
+          accounts,
+          tags: mergeCanonicalTags(tagLists),
+          chatGroups: mergeCanonicalChatGroups(chatGroupLists),
+          tasksByCustomer,
+          ordersByCustomer,
+          activitiesByCustomer,
+          notesByChat,
+          countryByChat,
+          personas,
+          defaultPersonaId,
+          repNamesByAccount,
+          siteStatuses,
+        });
+      }
+
+      if (pathname === '/api/mobile/multi/workspace/meta') {
+        if (req.method !== 'POST') return sendJson(res, 405, { error: 'method-not-allowed' });
+        const user = requireMultiUser(req);
+        const token = extractBearer(req);
+        const body = await readJson(req);
+        const targetSites = resolveMultiTargetSites(user);
+        if (!targetSites.length) throw problem('not-found');
+        const primarySite = user.site && targetSites.includes(user.site) ? user.site : targetSites[0];
+
+        // Per-account repName routes exclusively to that account's owning sub-site
+        if (body.setRepName && typeof body.setRepName === 'object') {
+          const owningSite = String(body.site || body.setRepName.site || primarySite).trim().toLowerCase();
+          if (!targetSites.includes(owningSite)) throw problem('forbidden');
+          const r = await fetchSubsiteJson(owningSite, '/api/mobile/workspace/meta', {
+            method: 'POST',
+            token,
+            body: { setRepName: body.setRepName },
+            timeoutMs: 10000,
+          });
+          if (!r.ok) return sendJson(res, r.status || 502, { error: r.error || 'upstream-failed' });
+          return sendJson(res, 200, { ...r.data, site: owningSite });
+        }
+
+        // Canonical primary-site write first, then mirror unified tag/group/persona definitions to secondary sites
+        const primaryRes = await fetchSubsiteJson(primarySite, '/api/mobile/workspace/meta', {
+          method: 'POST',
+          token,
+          body,
+          timeoutMs: 10000,
+        });
+        if (!primaryRes.ok) {
+          return sendJson(res, primaryRes.status || 502, { error: primaryRes.error || 'upstream-failed' });
+        }
+        const secondarySites = targetSites.filter(s => s !== primarySite);
+        const mirrorBody = { ...body };
+        if (primaryRes.data?.createdTag?.id && mirrorBody.createTag) {
+          mirrorBody.createTag = {
+            ...mirrorBody.createTag,
+            id: primaryRes.data.createdTag.id,
+            name: primaryRes.data.createdTag.name,
+            color: primaryRes.data.createdTag.color,
+            groupName: primaryRes.data.createdTag.groupName,
+          };
+        }
+        if (primaryRes.data?.createdChatGroup?.id && mirrorBody.createChatGroup) {
+          mirrorBody.createChatGroup = {
+            ...mirrorBody.createChatGroup,
+            id: primaryRes.data.createdChatGroup.id,
+            name: primaryRes.data.createdChatGroup.name,
+            color: primaryRes.data.createdChatGroup.color,
+          };
+        }
+        const syncedSites = [primarySite];
+        const failedSites = [];
+        if (secondarySites.length) {
+          const mirrorResults = await runBounded(secondarySites, 6, async sid => {
+            const r = await fetchSubsiteJson(sid, '/api/mobile/workspace/meta', {
+              method: 'POST',
+              token,
+              body: mirrorBody,
+              timeoutMs: 10000,
+            });
+            return { sid, ok: r.ok };
+          });
+          for (const mr of mirrorResults) {
+            if (mr.ok) syncedSites.push(mr.sid);
+            else failedSites.push(mr.sid);
+          }
+        }
+        return sendJson(res, 200, {
+          ...primaryRes.data,
+          primarySite,
+          syncedSites,
+          failedSites,
+        });
+      }
+
+      // 3. APNs Device Push Token Registration (sub-site or master)
       if (pathname === '/api/mobile/push/register') {
-        const user = requireAgent(req);
+        const user = siteId === 'master' ? requireSignedInAny(req) : requireAgent(req);
+        if (user.role === 'tech') throw problem('forbidden');
         if (!apnsPush) throw problem('not-enabled');
+        const deviceSite = siteId === 'master' ? (user.site || 'master') : siteId;
         if (req.method === 'POST') {
           const body = await readJson(req);
           const result = apnsPush.registerDevice({
             deviceToken: body.deviceToken,
             userId: user.id,
             username: user.username,
-            site: siteId,
+            site: deviceSite,
             platform: body.platform || 'ios',
             environment: body.environment || 'production',
             bundleId: body.bundleId || '',
@@ -1491,7 +2157,7 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
             appVersion: body.appVersion || '',
             mutedGroups: Boolean(body.mutedGroups),
           });
-          console.log(`mobile push registered user=${user.username} site=${siteId} env=${result.environment}`);
+          console.log(`mobile push registered user=${user.username} site=${deviceSite} env=${result.environment}`);
           return sendJson(res, 200, { ...result, apnsConfigured: apnsPush.isConfigured() });
         }
         if (req.method === 'DELETE') {
@@ -1505,8 +2171,10 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
 
       // 3b. Live Activity (ActivityKit) Push-to-Start & Update Token Registration
       if (pathname === '/api/mobile/push/live-activity') {
-        const user = requireAgent(req);
+        const user = siteId === 'master' ? requireSignedInAny(req) : requireAgent(req);
+        if (user.role === 'tech') throw problem('forbidden');
         if (!apnsPush || typeof apnsPush.registerLiveActivityToken !== 'function') throw problem('not-enabled');
+        const deviceSite = siteId === 'master' ? (user.site || 'master') : siteId;
         if (req.method === 'POST') {
           const body = await readJson(req);
           const result = apnsPush.registerLiveActivityToken({
@@ -1515,11 +2183,11 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
             activityId: body.activityId || '',
             userId: user.id,
             username: user.username,
-            site: siteId,
+            site: deviceSite,
             environment: body.environment || 'production',
             bundleId: body.bundleId || '',
           });
-          console.log(`mobile liveactivity registered user=${user.username} site=${siteId} kind=${result.tokenKind}`);
+          console.log(`mobile liveactivity registered user=${user.username} site=${deviceSite} kind=${result.tokenKind}`);
           return sendJson(res, 200, result);
         }
         if (req.method === 'DELETE') {
@@ -1537,7 +2205,8 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
       // 3c. Today's tenant-scoped paid sales summary (hydrates iOS Live Activity tall card)
       if (pathname === '/api/mobile/sales/today') {
         if (req.method !== 'GET') return sendJson(res, 405, { error: 'method-not-allowed' });
-        const user = requireAgent(req);
+        const user = siteId === 'master' ? requireSignedInAny(req) : requireAgent(req);
+        if (user.role === 'tech') throw problem('forbidden');
         const tz = Number(url.searchParams.get('tzOffsetMinutes') || 480);
         const summary = getAgentTodaySalesSummaryFromDir({
           dir,
@@ -1602,6 +2271,7 @@ function createMobileApi({ dir, siteId, site, waLink = null, apnsPush = null, no
           docVersion: proj.docVersion,
           lastEventSeq: proj.lastEventSeq,
           accounts: proj.accounts.map(a => ({
+            site: siteId,
             account: String(a.id || ''),
             id: String(a.id || ''),
             name: String(a.name || a.number || a.phone || a.id || ''),

@@ -391,9 +391,9 @@ struct FollowupsTabView: View {
                 if let chat = linkedChat {
                     Button {
                         if todo.isAbandoned && !todo.detail.checkoutUrl.isEmpty {
-                            appState.openChatWithPrefilledDraft(chat.chatId, text: todo.detail.checkoutUrl)
+                            appState.openChatWithPrefilledDraft(chat.chatId, text: todo.detail.checkoutUrl, site: chat.site)
                         } else {
-                            appState.openChatFromPush(chat.chatId)
+                            appState.openChatFromPush(chat.chatId, site: chat.site)
                         }
                     } label: {
                         Label(todo.isAbandoned && !todo.detail.checkoutUrl.isEmpty ? "带链接聊" : "去聊天", systemImage: "message.fill")
@@ -592,11 +592,13 @@ struct FollowupsTabView: View {
                                 if item.task.done {
                                     Button {
                                         let chatId = item.chat.chatId
+                                        let chatKey = item.chat.compositeKey
+                                        let targetSite = item.chat.site
                                         let taskId = item.task.id
-                                        appState.mockStore.reopenTask(chatId: chatId, taskId: taskId)
+                                        appState.mockStore.reopenTask(chatId: chatKey, taskId: taskId)
                                         appState.syncFromMockStore()
                                         appState.runOnlineSync("重新打开跟进", refreshWorkspace: true) {
-                                            try await appState.api.patchCustomer(chatId: chatId, toggleTaskId: taskId)
+                                            try await appState.api.patchCustomer(chatId: chatId, toggleTaskId: taskId, site: targetSite)
                                         }
                                         appState.showToast("已重新打开该条跟进待办")
                                     } label: {
@@ -619,7 +621,7 @@ struct FollowupsTabView: View {
                                 }
 
                                 Button {
-                                    appState.openChatFromPush(item.chat.chatId)
+                                    appState.openChatFromPush(item.chat.chatId, site: item.chat.site)
                                 } label: {
                                     Label("去聊天", systemImage: "message")
                                         .font(.caption.weight(.semibold))
@@ -713,7 +715,7 @@ struct FollowupsTabView: View {
                             .controlSize(.small)
 
                             Button {
-                                appState.openChatFromPush(entry.chat.chatId)
+                                appState.openChatFromPush(entry.chat.chatId, site: entry.chat.site)
                             } label: {
                                 Label("去聊天", systemImage: "message")
                                     .font(.caption.weight(.semibold))
@@ -725,10 +727,12 @@ struct FollowupsTabView: View {
 
                             Button(role: .destructive) {
                                 let chatId = entry.chat.chatId
-                                appState.mockStore.removeClosedRecord(chatId: chatId)
+                                let chatKey = entry.chat.compositeKey
+                                let targetSite = entry.chat.site
+                                appState.mockStore.removeClosedRecord(chatId: chatKey)
                                 appState.syncFromMockStore()
                                 appState.runOnlineSync("重新开启跟进", refreshWorkspace: true) {
-                                    try await appState.api.patchCustomer(chatId: chatId, reopenEngagement: true)
+                                    try await appState.api.patchCustomer(chatId: chatId, reopenEngagement: true, site: targetSite)
                                 }
                             } label: {
                                 Image(systemName: "trash")
@@ -911,8 +915,10 @@ struct CompleteFollowupLoopSheet: View {
                         let chosenNextTitle = nextTitle
                         let chosenPriority = nextPriority
 
+                        let chatKey = chat.compositeKey
+                        let targetSite = chat.site
                         appState.mockStore.completeTaskWithLoop(
-                            chatId: chatId,
+                            chatId: chatKey,
                             taskId: taskId,
                             outcome: outcome,
                             outcomeNote: outcomeNote.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -931,14 +937,16 @@ struct CompleteFollowupLoopSheet: View {
                                     chatId: chatId,
                                     completeTaskId: taskId,
                                     outcome: fullOutcome,
-                                    closeEngagement: .init(reason: cleanCloseReason, syncStatus: syncSt)
+                                    closeEngagement: .init(reason: cleanCloseReason, syncStatus: syncSt),
+                                    site: targetSite
                                 )
                             } else {
                                 try await appState.api.patchCustomer(
                                     chatId: chatId,
                                     completeTaskId: taskId,
                                     outcome: fullOutcome,
-                                    nextTask: .init(title: chosenNextTitle, due: nextDueIso, priority: chosenPriority)
+                                    nextTask: .init(title: chosenNextTitle, due: nextDueIso, priority: chosenPriority),
+                                    site: targetSite
                                 )
                             }
                         }
@@ -975,7 +983,7 @@ struct ScheduleFollowupSheet: View {
                 Section("目标客户") {
                     Picker("客户", selection: $selectedChatId) {
                         ForEach(appState.mockStore.allDirectUnfiltered()) { c in
-                            Text("\(c.name)\(c.engagement == "closed" ? " · 已结束跟进" : "")").tag(c.chatId)
+                            Text("\(c.name)\(appState.isMultiSiteSession && !c.site.isEmpty ? " [\(c.site)]" : "")\(c.engagement == "closed" ? " · 已结束跟进" : "")").tag(c.compositeKey)
                         }
                     }
                     if selectedChat?.engagement == "closed" {
@@ -1007,7 +1015,7 @@ struct ScheduleFollowupSheet: View {
                             let prio = priority
                             let wasClosed = c.engagement == "closed"
                             appState.mockStore.scheduleFollowup(
-                                chatId: c.chatId,
+                                chatId: c.compositeKey,
                                 title: cleanTitle,
                                 dueIso: dueIso,
                                 priority: prio
@@ -1019,7 +1027,8 @@ struct ScheduleFollowupSheet: View {
                                     addTaskTitle: cleanTitle,
                                     addTaskDue: dueIso,
                                     addTaskPriority: prio,
-                                    reopenEngagement: wasClosed ? true : nil
+                                    reopenEngagement: wasClosed ? true : nil,
+                                    site: c.site
                                 )
                             }
                             appState.showToast("已保存跟进计划")
@@ -1032,7 +1041,7 @@ struct ScheduleFollowupSheet: View {
             }
             .onAppear {
                 let target = initialChat ?? appState.directChats.first
-                selectedChatId = target?.chatId ?? ""
+                selectedChatId = target?.compositeKey ?? ""
                 if target?.engagement == "closed" {
                     title = "重新联系并了解最新需求"
                 }
@@ -1069,23 +1078,26 @@ struct SnoozeFollowupSheet: View {
                         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
                         let dueIso = DesktopDateHelper.isoString(dueDate)
                         let chatId = chat.chatId
+                        let chatKey = chat.compositeKey
+                        let targetSite = chat.site
                         let wasClosed = chat.engagement == "closed"
                         let existingTaskId = appState.mockStore.health(for: chat).nextTask?.id
                         appState.mockStore.snoozeFollowup(
-                            chatId: chatId,
+                            chatId: chatKey,
                             dueIso: dueIso,
                             title: cleanTitle
                         )
                         appState.syncFromMockStore()
                         appState.runOnlineSync("安排跟进", refreshWorkspace: true) {
                             if let tid = existingTaskId {
-                                try await appState.api.patchCustomer(chatId: chatId, postponeTaskId: tid, postponeDue: dueIso)
+                                try await appState.api.patchCustomer(chatId: chatId, postponeTaskId: tid, postponeDue: dueIso, site: targetSite)
                             } else {
                                 try await appState.api.patchCustomer(
                                     chatId: chatId,
                                     addTaskTitle: cleanTitle,
                                     addTaskDue: dueIso,
-                                    reopenEngagement: wasClosed ? true : nil
+                                    reopenEngagement: wasClosed ? true : nil,
+                                    site: targetSite
                                 )
                             }
                         }
@@ -1151,10 +1163,12 @@ struct CloseEngagementSheet: View {
                     Button("确认结束") {
                         let cleanReason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
                         let chatId = chat.chatId
-                        appState.mockStore.closeEngagement(chatId: chatId, reason: cleanReason)
+                        let chatKey = chat.compositeKey
+                        let targetSite = chat.site
+                        appState.mockStore.closeEngagement(chatId: chatKey, reason: cleanReason)
                         appState.syncFromMockStore()
                         appState.runOnlineSync("结束跟进", refreshWorkspace: true) {
-                            try await appState.api.patchCustomer(chatId: chatId, closeEngagement: .init(reason: cleanReason))
+                            try await appState.api.patchCustomer(chatId: chatId, closeEngagement: .init(reason: cleanReason), site: targetSite)
                         }
                         appState.showToast("已结束该客户跟进")
                         dismiss()

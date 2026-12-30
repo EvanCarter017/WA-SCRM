@@ -176,6 +176,13 @@ function openDeviceRegistry(file, { now = () => Date.now() } = {}) {
     return db.prepare('SELECT * FROM push_devices WHERE site = ? ORDER BY updated_at DESC').all(String(site || '').trim().toLowerCase());
   }
 
+  function listForUserIds(userIds = []) {
+    const ids = [...new Set((Array.isArray(userIds) ? userIds : []).map(Number).filter(n => Number.isInteger(n) && n > 0))];
+    if (!ids.length) return [];
+    const ph = ids.map(() => '?').join(', ');
+    return db.prepare(`SELECT * FROM push_devices WHERE user_id IN (${ph}) ORDER BY updated_at DESC`).all(...ids);
+  }
+
   function listAllIos() {
     return db.prepare("SELECT * FROM push_devices WHERE platform = 'ios' ORDER BY updated_at DESC").all();
   }
@@ -249,6 +256,7 @@ function openDeviceRegistry(file, { now = () => Date.now() } = {}) {
     unregister,
     removeStale,
     listForSite,
+    listForUserIds,
     listAllIos,
     listForUser,
     registerLiveActivity,
@@ -327,7 +335,7 @@ function createHttp2Transport({ timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
   };
 }
 
-function createApnsService({ dir, envFile = '', now = () => Date.now(), transport = null } = {}) {
+function createApnsService({ dir, envFile = '', auth = null, now = () => Date.now(), transport = null } = {}) {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const registry = openDeviceRegistry(path.join(dir, 'mobile-push.db'), { now });
   const h2 = transport || createHttp2Transport();
@@ -438,33 +446,49 @@ function createApnsService({ dir, envFile = '', now = () => Date.now(), transpor
   async function notifyIncomingMessage({ siteId, account = '', chatId = '', customerId = '', phone = '', messageId = '', title = '', subtitle = '', body = '', badge = 1, isGroup = false }) {
     const cfg = getConfig();
     if (!cfg.configured) return { attempted: 0, sent: 0, skipped: 'not-configured' };
-    const devices = registry.listForSite(siteId).filter(d => d.platform === 'ios' && !(isGroup && d.muted_groups));
+    const directDevices = registry.listForSite(siteId);
+    const boundUsers = typeof auth?.listUsersForSite === 'function' ? auth.listUsersForSite(siteId) : [];
+    const boundUserIds = boundUsers.map(u => u.id);
+    const boundDevices = boundUserIds.length ? registry.listForUserIds(boundUserIds) : [];
+    const userById = new Map(boundUsers.map(u => [Number(u.id), u]));
+    const mergedByToken = new Map();
+    for (const d of [...directDevices, ...boundDevices]) {
+      if (!d || d.platform !== 'ios' || (isGroup && d.muted_groups)) continue;
+      if (!mergedByToken.has(d.device_token)) mergedByToken.set(d.device_token, d);
+    }
+    const devices = [...mergedByToken.values()];
     if (!devices.length) return { attempted: 0, sent: 0, skipped: 'no-devices' };
     const safeTitle = cleanText(title || (isGroup ? '新群聊消息' : '新客户消息'), 80);
-    const safeSubtitle = cleanText(subtitle, 60);
+    const safeSubtitleBase = cleanText(subtitle, 60);
     const safeBody = cleanText(body || '发来一条新消息', 180);
     const safeBadge = Math.max(1, Math.min(9999, Math.trunc(Number(badge) || 1)));
-    const alert = safeSubtitle ? { title: safeTitle, subtitle: safeSubtitle, body: safeBody } : { title: safeTitle, body: safeBody };
     const avatarUrl = buildSignedAvatarUrl({ customerId, phone, chatId });
-    const payload = {
-      aps: {
-        alert,
-        sound: 'default',
-        badge: safeBadge,
-        'mutable-content': 1,
-        'thread-id': String(chatId || siteId).slice(0, 80),
-      },
-      site: String(siteId || ''),
-      account: String(account || ''),
-      chatId: String(chatId || ''),
-      customerId: String(customerId || ''),
-      senderName: safeTitle,
-      conversationId: String(chatId || customerId || siteId),
-      ...(avatarUrl ? { avatarUrl } : {}),
-      messageId: String(messageId || ''),
-      isGroup: Boolean(isGroup),
-    };
-    const results = await Promise.all(devices.map(d => sendToDevice(d, payload, { collapseId: messageId || chatId })));
+    const compositeThread = `${String(siteId || '')}::${String(chatId || siteId || '')}`;
+    const results = await Promise.all(devices.map(d => {
+      const owner = userById.get(Number(d.user_id));
+      const isMultiSite = Boolean(owner && Array.isArray(owner.sites) && owner.sites.length > 1);
+      const effSubtitle = safeSubtitleBase || (isMultiSite && siteId ? cleanText(`子站 ${siteId}`, 60) : '');
+      const alert = effSubtitle ? { title: safeTitle, subtitle: effSubtitle, body: safeBody } : { title: safeTitle, body: safeBody };
+      const payload = {
+        aps: {
+          alert,
+          sound: 'default',
+          badge: safeBadge,
+          'mutable-content': 1,
+          'thread-id': compositeThread.slice(0, 80),
+        },
+        site: String(siteId || ''),
+        account: String(account || ''),
+        chatId: String(chatId || ''),
+        customerId: String(customerId || ''),
+        senderName: safeTitle,
+        conversationId: `${String(siteId || '')}::${String(chatId || customerId || siteId)}`,
+        ...(avatarUrl ? { avatarUrl } : {}),
+        messageId: String(messageId || ''),
+        isGroup: Boolean(isGroup),
+      };
+      return sendToDevice(d, payload, { collapseId: `${siteId || 'site'}:${messageId || chatId}` });
+    }));
     const sent = results.filter(r => r.sent).length;
     if (sent > 0) console.log(`apns push ok site=${siteId} devices=${devices.length} sent=${sent} group=${isGroup ? 1 : 0}`);
     return { attempted: devices.length, sent, results };

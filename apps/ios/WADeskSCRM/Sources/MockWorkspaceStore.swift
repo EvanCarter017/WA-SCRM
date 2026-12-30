@@ -210,15 +210,15 @@ final class MockWorkspaceStore {
 
     func hydrateOnlineChats(direct: [ChatSummary], archived: [ChatSummary] = [], groups: [ChatSummary]) {
         var combinedDirect = direct
-        var seen = Set(direct.map(\.chatId))
-        for item in archived where !seen.contains(item.chatId) {
-            seen.insert(item.chatId)
+        var seen = Set(direct.map(\.compositeKey))
+        for item in archived where !seen.contains(item.compositeKey) {
+            seen.insert(item.compositeKey)
             combinedDirect.append(item)
         }
         directChats = combinedDirect
         groupChats = groups
         for c in combinedDirect where !c.language.isEmpty {
-            languageByChat[c.chatId] = c.language
+            languageByChat[c.compositeKey] = c.language
         }
     }
 
@@ -226,14 +226,14 @@ final class MockWorkspaceStore {
     func hydrateOnlineDirectChatsPreservingArchived(_ direct: [ChatSummary]) {
         let existingArchived = directChats.filter(\.archived)
         var combined = direct
-        var seen = Set(direct.map(\.chatId))
-        for item in existingArchived where !seen.contains(item.chatId) {
-            seen.insert(item.chatId)
+        var seen = Set(direct.map(\.compositeKey))
+        for item in existingArchived where !seen.contains(item.compositeKey) {
+            seen.insert(item.compositeKey)
             combined.append(item)
         }
         directChats = combined
         for c in combined where !c.language.isEmpty {
-            languageByChat[c.chatId] = c.language
+            languageByChat[c.compositeKey] = c.language
         }
     }
 
@@ -241,14 +241,14 @@ final class MockWorkspaceStore {
     func hydrateOnlineArchivedChats(_ archived: [ChatSummary]) {
         let activeDirect = directChats.filter { !$0.archived }
         var combined = activeDirect
-        var seen = Set(activeDirect.map(\.chatId))
-        for item in archived where !seen.contains(item.chatId) {
-            seen.insert(item.chatId)
+        var seen = Set(activeDirect.map(\.compositeKey))
+        for item in archived where !seen.contains(item.compositeKey) {
+            seen.insert(item.compositeKey)
             combined.append(item)
         }
         directChats = combined
         for c in combined where !c.language.isEmpty {
-            languageByChat[c.chatId] = c.language
+            languageByChat[c.compositeKey] = c.language
         }
     }
 
@@ -258,7 +258,8 @@ final class MockWorkspaceStore {
     }
 
     func hydrateOnlineMessages(chatId: String, messages: [ChatMessage]) {
-        messagesByChat[chatId] = messages
+        let key = resolvedChatKey(chatId)
+        messagesByChat[key] = messages
     }
 
     func hydrateOnlineCRM(
@@ -497,18 +498,57 @@ final class MockWorkspaceStore {
         return raw
     }
 
-    // MARK: - Health & Signal Evaluation (1:1 Desktop)
+    // MARK: - Health & Signal Evaluation (1:1 Desktop, Multi-Site Safe)
+
+    private func resolvedChatKey(_ rawKey: String) -> String {
+        if let found = chat(by: rawKey) {
+            return found.compositeKey
+        }
+        return rawKey
+    }
+
+    private func tasksList(for chat: ChatSummary) -> [FollowupTask] {
+        if let list = tasksByCustomer[chat.customerKey] { return list }
+        if !chat.customerId.isEmpty, let list = tasksByCustomer[chat.customerId] { return list }
+        return []
+    }
+
+    private func ordersList(for chat: ChatSummary) -> [CustomerOrder] {
+        if let list = ordersByCustomer[chat.customerKey] { return list }
+        if !chat.customerId.isEmpty, let list = ordersByCustomer[chat.customerId] { return list }
+        return []
+    }
+
+    private func activitiesList(for chat: ChatSummary) -> [ActivityLogEntry] {
+        if let list = activitiesByCustomer[chat.customerKey] { return list }
+        if !chat.customerId.isEmpty, let list = activitiesByCustomer[chat.customerId] { return list }
+        return []
+    }
+
+    private func storageCustomerKey(for chat: ChatSummary) -> String {
+        if tasksByCustomer[chat.customerKey] != nil || ordersByCustomer[chat.customerKey] != nil || activitiesByCustomer[chat.customerKey] != nil {
+            return chat.customerKey
+        }
+        if !chat.site.isEmpty {
+            return chat.customerKey
+        }
+        return chat.customerId
+    }
+
+    func repName(for account: WAAccountStatus) -> String {
+        repNamesByAccount[account.accountKey] ?? repNamesByAccount[account.account] ?? ""
+    }
 
     func lastInboundAtMs(for chatId: String) -> Int64? {
-        (messagesByChat[chatId] ?? [])
+        messages(for: chatId)
             .filter { $0.side == "in" && $0.type != "handoff" && $0.status != "revoked" }
             .map(\.timestampMs)
             .max()
     }
 
     func health(for chat: ChatSummary) -> EngagementHealth {
-        let tasks = tasksByCustomer[chat.customerId] ?? []
-        return EngagementHealth.evaluate(chat: chat, tasks: tasks, lastInboundAtMs: lastInboundAtMs(for: chat.chatId))
+        let tasks = tasksList(for: chat)
+        return EngagementHealth.evaluate(chat: chat, tasks: tasks, lastInboundAtMs: lastInboundAtMs(for: chat.compositeKey))
     }
 
     func isAwaitingReply(_ chat: ChatSummary) -> Bool {
@@ -562,12 +602,34 @@ final class MockWorkspaceStore {
         directChats + groupChats
     }
 
-    func chat(by chatId: String) -> ChatSummary? {
-        directChats.first(where: { $0.chatId == chatId }) ?? groupChats.first(where: { $0.chatId == chatId })
+    func chat(by key: String) -> ChatSummary? {
+        if let exact = directChats.first(where: { $0.compositeKey == key }) ?? groupChats.first(where: { $0.compositeKey == key }) {
+            return exact
+        }
+        return directChats.first(where: { $0.chatId == key }) ?? groupChats.first(where: { $0.chatId == key })
     }
 
-    func chat(byCustomerId customerId: String) -> ChatSummary? {
-        directChats.first(where: { $0.customerId == customerId }) ?? groupChats.first(where: { $0.customerId == customerId })
+    func chat(bySite site: String, chatId: String) -> ChatSummary? {
+        let cleanSite = site.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !cleanSite.isEmpty {
+            let composite = ChatSummary.makeCompositeKey(site: cleanSite, chatId: chatId)
+            if let exact = directChats.first(where: { $0.compositeKey == composite }) ?? groupChats.first(where: { $0.compositeKey == composite }) {
+                return exact
+            }
+        }
+        return chat(by: chatId)
+    }
+
+    func chat(byCustomerId customerId: String, site: String = "") -> ChatSummary? {
+        let cleanSite = site.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !cleanSite.isEmpty {
+            if let exact = directChats.first(where: { $0.site == cleanSite && $0.customerId == customerId })
+                ?? groupChats.first(where: { $0.site == cleanSite && $0.customerId == customerId }) {
+                return exact
+            }
+        }
+        return directChats.first(where: { $0.customerKey == customerId || $0.customerId == customerId })
+            ?? groupChats.first(where: { $0.customerKey == customerId || $0.customerId == customerId })
     }
 
     func tagName(for id: String) -> String {
@@ -583,11 +645,16 @@ final class MockWorkspaceStore {
     }
 
     func messages(for chatId: String) -> [ChatMessage] {
-        messagesByChat[chatId] ?? []
+        if let exact = messagesByChat[chatId] { return exact }
+        let key = resolvedChatKey(chatId)
+        if key != chatId, let resolved = messagesByChat[key] { return resolved }
+        let (_, raw) = ChatSummary.splitCompositeKey(chatId)
+        if raw != chatId, let fallback = messagesByChat[raw] { return fallback }
+        return []
     }
 
     func extractChatMediaBundle(chatId: String) -> ChatMediaBundle {
-        let msgs = (messagesByChat[chatId] ?? []).filter { $0.status != "revoked" && !$0.isHandoffDivider }
+        let msgs = messages(for: chatId).filter { $0.status != "revoked" && !$0.isHandoffDivider }
         var media: [ChatMessage] = []
         var docs: [ChatMessage] = []
         var links: [ChatMediaBundle.LinkItem] = []
@@ -614,11 +681,12 @@ final class MockWorkspaceStore {
 
     func removeLocalMessages(chatId: String, ids: Set<String>) {
         guard !ids.isEmpty else { return }
-        if var list = messagesByChat[chatId] {
+        let key = resolvedChatKey(chatId)
+        if var list = messagesByChat[key] {
             list.removeAll { !$0.isHandoffDivider && (ids.contains($0.id) || (!$0.waId.isEmpty && ids.contains($0.waId))) }
-            messagesByChat[chatId] = list
+            messagesByChat[key] = list
             if let lastReal = list.last(where: { !$0.isHandoffDivider }) {
-                if let idx = directChats.firstIndex(where: { $0.chatId == chatId }) {
+                if let idx = directChats.firstIndex(where: { $0.compositeKey == key || $0.chatId == chatId }) {
                     directChats[idx].lastMessageText = lastReal.text.isEmpty && lastReal.hasMedia ? "[媒体消息]" : lastReal.text
                     directChats[idx].lastMessageSide = lastReal.side
                     directChats[idx].lastMessageAt = lastReal.timestampMs
@@ -627,12 +695,13 @@ final class MockWorkspaceStore {
         }
     }
 
-    /// Unified smart customer/chat search matcher: name, phone (with/without symbols), tags, groups, source, notes, order numbers, and loaded messages.
+    /// Unified smart customer/chat search matcher: name, phone (with/without symbols), site, tags, groups, source, notes, order numbers, and loaded messages.
     func matchesCustomerSearch(_ chat: ChatSummary, query rawQuery: String, includeMessages: Bool = false) -> Bool {
         let q = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return true }
         if chat.name.lowercased().contains(q)
             || chat.phone.lowercased().contains(q)
+            || chat.site.lowercased().contains(q)
             || chat.source.lowercased().contains(q)
             || chat.campaign.lowercased().contains(q)
             || chat.lastMessageText.lowercased().contains(q) {
@@ -652,18 +721,18 @@ final class MockWorkspaceStore {
         if chat.groups.contains(where: { (chatGroupDef(for: $0)?.name.lowercased().contains(q) ?? false) }) {
             return true
         }
-        if let notes = notesByChat[chat.chatId], notes.lowercased().contains(q) {
+        if let notes = notesByChat[chat.compositeKey] ?? notesByChat[chat.chatId], notes.lowercased().contains(q) {
             return true
         }
-        if let country = countryByChat[chat.chatId], country.lowercased().contains(q) {
+        if let country = countryByChat[chat.compositeKey] ?? countryByChat[chat.chatId], country.lowercased().contains(q) {
             return true
         }
-        if let orders = ordersByCustomer[chat.customerId],
-           orders.contains(where: { $0.number.lowercased().contains(q) || $0.store.lowercased().contains(q) }) {
+        let orders = ordersList(for: chat)
+        if orders.contains(where: { $0.number.lowercased().contains(q) || $0.store.lowercased().contains(q) }) {
             return true
         }
         if includeMessages {
-            return (messagesByChat[chat.chatId] ?? []).contains { m in
+            return messages(for: chat.compositeKey).contains { m in
                 !m.isHandoffDivider && (m.text.lowercased().contains(q) || m.translation.lowercased().contains(q))
             }
         }
@@ -672,13 +741,15 @@ final class MockWorkspaceStore {
 
     func customerProfile(for chatId: String) -> CustomerDetailProfile? {
         guard let chat = chat(by: chatId) else { return nil }
-        let tasks = tasksByCustomer[chat.customerId] ?? []
-        let orders = (ordersByCustomer[chat.customerId] ?? []).sorted { $0.placedAt > $1.placedAt }
-        let acts = activitiesByCustomer[chat.customerId] ?? []
+        let tasks = tasksList(for: chat)
+        let orders = ordersList(for: chat).sorted { $0.placedAt > $1.placedAt }
+        let acts = activitiesList(for: chat)
+        let note = notesByChat[chat.compositeKey] ?? notesByChat[chat.chatId] ?? ""
+        let country = countryByChat[chat.compositeKey] ?? countryByChat[chat.chatId] ?? "美国 · EST"
         return CustomerDetailProfile(
             chat: chat,
-            notes: notesByChat[chatId] ?? "",
-            countryLabel: countryByChat[chatId] ?? "美国 · EST",
+            notes: note,
+            countryLabel: country,
             tasks: tasks,
             orders: orders,
             activities: acts,
@@ -690,7 +761,7 @@ final class MockWorkspaceStore {
         var result: [FollowupOverviewItem] = []
         for chat in directChats {
             if !tagFilter.isEmpty && !tagFilter.isSubset(of: Set(chat.tags)) { continue }
-            let tasks = tasksByCustomer[chat.customerId] ?? []
+            let tasks = tasksList(for: chat)
             let h = health(for: chat)
             for t in tasks {
                 let overdue = !t.done && DesktopDateHelper.isBeforeToday(t.due)
@@ -755,11 +826,12 @@ final class MockWorkspaceStore {
     }
 
     func scheduleFollowup(chatId: String, title: String, dueIso: String, priority: String = "normal") {
-        guard let idx = directChats.firstIndex(where: { $0.chatId == chatId }) else { return }
+        guard let idx = directChats.firstIndex(where: { $0.compositeKey == chatId || $0.chatId == chatId }) else { return }
         let c = directChats[idx]
         if c.engagement == "closed" {
-            reopenEngagement(chatId: chatId)
+            reopenEngagement(chatId: c.compositeKey)
         }
+        let cKey = storageCustomerKey(for: c)
         let task = FollowupTask(
             id: "t_\(UUID().uuidString.prefix(8))",
             customerId: c.customerId,
@@ -768,23 +840,24 @@ final class MockWorkspaceStore {
             done: false,
             priority: priority
         )
-        tasksByCustomer[c.customerId, default: []].append(task)
-        logActivity(customerId: c.customerId, category: "followup", text: "安排跟进：\(title)（提醒：\(DesktopDateHelper.shortDueLabel(dueIso))）")
+        tasksByCustomer[cKey, default: []].append(task)
+        logActivity(customerId: cKey, category: "followup", text: "安排跟进：\(title)（提醒：\(DesktopDateHelper.shortDueLabel(dueIso))）")
     }
 
     /// Desktop snooze: if customer already has a pending task, postpone it; otherwise create one.
     func snoozeFollowup(chatId: String, dueIso: String, title: String) {
         guard let c = chat(by: chatId), !c.isGroup else { return }
-        let pending = (tasksByCustomer[c.customerId] ?? []).filter { !$0.done }
+        let cKey = storageCustomerKey(for: c)
+        let pending = tasksList(for: c).filter { !$0.done }
         if let first = pending.first,
-           let idx = tasksByCustomer[c.customerId]?.firstIndex(where: { $0.id == first.id }) {
-            tasksByCustomer[c.customerId]?[idx].due = dueIso
+           let idx = tasksByCustomer[cKey]?.firstIndex(where: { $0.id == first.id }) {
+            tasksByCustomer[cKey]?[idx].due = dueIso
             if !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                tasksByCustomer[c.customerId]?[idx].title = title
+                tasksByCustomer[cKey]?[idx].title = title
             }
-            logActivity(customerId: c.customerId, category: "followup", text: "顺延跟进至 \(DesktopDateHelper.shortDueLabel(dueIso))：\(tasksByCustomer[c.customerId]?[idx].title ?? title)")
+            logActivity(customerId: cKey, category: "followup", text: "顺延跟进至 \(DesktopDateHelper.shortDueLabel(dueIso))：\(tasksByCustomer[cKey]?[idx].title ?? title)")
         } else {
-            scheduleFollowup(chatId: chatId, title: title.isEmpty ? "跟进客户最新反馈" : title, dueIso: dueIso)
+            scheduleFollowup(chatId: c.compositeKey, title: title.isEmpty ? "跟进客户最新反馈" : title, dueIso: dueIso)
         }
     }
 
@@ -802,16 +875,17 @@ final class MockWorkspaceStore {
         closeReason: String = "",
         syncCustomerStatus: String? = nil
     ) {
-        guard let idx = directChats.firstIndex(where: { $0.chatId == chatId }) else { return }
-        let cid = directChats[idx].customerId
+        guard let idx = directChats.firstIndex(where: { $0.compositeKey == chatId || $0.chatId == chatId }) else { return }
+        let c = directChats[idx]
+        let cKey = storageCustomerKey(for: c)
         let nowIso = DesktopDateHelper.isoString(Date())
 
-        if let tidx = tasksByCustomer[cid]?.firstIndex(where: { $0.id == taskId }) {
-            tasksByCustomer[cid]?[tidx].done = true
-            tasksByCustomer[cid]?[tidx].outcome = outcomeNote.isEmpty ? outcome : "\(outcome) · \(outcomeNote)"
-            tasksByCustomer[cid]?[tidx].completedAt = nowIso
-            let title = tasksByCustomer[cid]?[tidx].title ?? "跟进事项"
-            logActivity(customerId: cid, category: "followup", text: "完成跟进「\(title)」· 结果：\(outcome)\(outcomeNote.isEmpty ? "" : "（\(outcomeNote)）")")
+        if let tidx = tasksByCustomer[cKey]?.firstIndex(where: { $0.id == taskId }) {
+            tasksByCustomer[cKey]?[tidx].done = true
+            tasksByCustomer[cKey]?[tidx].outcome = outcomeNote.isEmpty ? outcome : "\(outcome) · \(outcomeNote)"
+            tasksByCustomer[cKey]?[tidx].completedAt = nowIso
+            let title = tasksByCustomer[cKey]?[tidx].title ?? "跟进事项"
+            logActivity(customerId: cKey, category: "followup", text: "完成跟进「\(title)」· 结果：\(outcome)\(outcomeNote.isEmpty ? "" : "（\(outcomeNote)）")")
         }
 
         if let updatedTags {
@@ -819,30 +893,32 @@ final class MockWorkspaceStore {
         }
 
         if nextAction == "close" {
-            closeEngagement(chatId: chatId, reason: closeReason.isEmpty ? outcome : closeReason, syncStatus: syncCustomerStatus, updatedTags: nil)
+            closeEngagement(chatId: c.compositeKey, reason: closeReason.isEmpty ? outcome : closeReason, syncStatus: syncCustomerStatus, updatedTags: nil)
         } else {
             let tTitle = nextTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "跟进客户最新反馈" : nextTitle
             let due = nextDueIso.isEmpty ? DesktopDateHelper.isoString(Date().addingTimeInterval(48 * 3600)) : nextDueIso
-            scheduleFollowup(chatId: chatId, title: tTitle, dueIso: due, priority: nextPriority)
+            scheduleFollowup(chatId: c.compositeKey, title: tTitle, dueIso: due, priority: nextPriority)
         }
     }
 
     func reopenTask(chatId: String, taskId: String) {
         guard let c = chat(by: chatId) else { return }
         if c.engagement == "closed" {
-            reopenEngagement(chatId: chatId)
+            reopenEngagement(chatId: c.compositeKey)
         }
-        if let idx = tasksByCustomer[c.customerId]?.firstIndex(where: { $0.id == taskId }) {
-            tasksByCustomer[c.customerId]?[idx].done = false
-            let title = tasksByCustomer[c.customerId]?[idx].title ?? ""
-            logActivity(customerId: c.customerId, category: "followup", text: "重新打开跟进待办：\(title)")
+        let cKey = storageCustomerKey(for: c)
+        if let idx = tasksByCustomer[cKey]?.firstIndex(where: { $0.id == taskId }) {
+            tasksByCustomer[cKey]?[idx].done = false
+            let title = tasksByCustomer[cKey]?[idx].title ?? ""
+            logActivity(customerId: cKey, category: "followup", text: "重新打开跟进待办：\(title)")
         }
     }
 
     /// 1:1 Desktop `lcCloseEngagement(c, reason)`
     func closeEngagement(chatId: String, reason: String, syncStatus: String? = nil, updatedTags: [String]? = nil) {
-        guard let idx = directChats.firstIndex(where: { $0.chatId == chatId }) else { return }
-        let cid = directChats[idx].customerId
+        guard let idx = directChats.firstIndex(where: { $0.compositeKey == chatId || $0.chatId == chatId }) else { return }
+        let c = directChats[idx]
+        let cKey = storageCustomerKey(for: c)
         let nowIso = DesktopDateHelper.isoString(Date())
         directChats[idx].engagement = "closed"
         directChats[idx].closedReason = reason
@@ -852,46 +928,51 @@ final class MockWorkspaceStore {
         if let updatedTags { directChats[idx].tags = updatedTags }
         if let syncStatus, !syncStatus.isEmpty { directChats[idx].status = syncStatus }
 
-        if var list = tasksByCustomer[cid] {
+        if var list = tasksByCustomer[cKey] {
             for i in list.indices where !list[i].done {
                 list[i].done = true
                 list[i].outcome = "随结束跟进自动结清"
                 list[i].completedAt = nowIso
             }
-            tasksByCustomer[cid] = list
+            tasksByCustomer[cKey] = list
         }
-        logActivity(customerId: cid, category: "followup", text: "结束跟进 · \(reason)")
+        logActivity(customerId: cKey, category: "followup", text: "结束跟进 · \(reason)")
     }
 
     /// 1:1 Desktop `lcReopenEngagement(c)`
     func reopenEngagement(chatId: String) {
-        guard let idx = directChats.firstIndex(where: { $0.chatId == chatId }),
+        guard let idx = directChats.firstIndex(where: { $0.compositeKey == chatId || $0.chatId == chatId }),
               directChats[idx].engagement == "closed" else { return }
-        let prevReason = directChats[idx].closedReason
+        let c = directChats[idx]
+        let cKey = storageCustomerKey(for: c)
+        let prevReason = c.closedReason
         directChats[idx].engagement = "open"
         directChats[idx].reactivatedCount += 1
         directChats[idx].unread = 0
         directChats[idx].recontactAckAt = 0
-        logActivity(customerId: directChats[idx].customerId, category: "followup", text: "重新跟进（第 \(directChats[idx].reactivatedCount) 次）· 此前结束原因：\(prevReason.isEmpty ? "未记录" : prevReason)")
+        logActivity(customerId: cKey, category: "followup", text: "重新跟进（第 \(directChats[idx].reactivatedCount) 次）· 此前结束原因：\(prevReason.isEmpty ? "未记录" : prevReason)")
     }
 
     func removeClosedRecord(chatId: String) {
-        guard let idx = directChats.firstIndex(where: { $0.chatId == chatId }),
+        guard let idx = directChats.firstIndex(where: { $0.compositeKey == chatId || $0.chatId == chatId }),
               directChats[idx].engagement == "closed" else { return }
+        let cKey = storageCustomerKey(for: directChats[idx])
         directChats[idx].engagement = "open"
         directChats[idx].closedReason = ""
         directChats[idx].closedAt = ""
         directChats[idx].recontactAckAt = 0
-        logActivity(customerId: directChats[idx].customerId, category: "followup", text: "移出已结束跟进列表")
+        logActivity(customerId: cKey, category: "followup", text: "移出已结束跟进列表")
     }
 
     /// 1:1 Desktop `lcAckReply`: 无需回复 — clears awaiting/recontact alert until customer writes again.
     func acknowledgeNoReplyNeeded(chatId: String) {
-        guard let idx = directChats.firstIndex(where: { $0.chatId == chatId }) else { return }
-        let nowMs = max(Int64(Date().timeIntervalSince1970 * 1000), lastInboundAtMs(for: chatId) ?? 0)
+        guard let idx = directChats.firstIndex(where: { $0.compositeKey == chatId || $0.chatId == chatId }) else { return }
+        let c = directChats[idx]
+        let cKey = storageCustomerKey(for: c)
+        let nowMs = max(Int64(Date().timeIntervalSince1970 * 1000), lastInboundAtMs(for: c.compositeKey) ?? 0)
         directChats[idx].unread = 0
         directChats[idx].recontactAckAt = nowMs
-        logActivity(customerId: directChats[idx].customerId, category: "followup", text: "标记「无需回复」（客户下次来信自动恢复提醒）")
+        logActivity(customerId: cKey, category: "followup", text: "标记「无需回复」（客户下次来信自动恢复提醒）")
     }
 
     // MARK: - Order Tracking Mutations (1:1 PRODUCT.md #10)
@@ -900,39 +981,43 @@ final class MockWorkspaceStore {
         guard let c = chat(by: chatId), !c.isGroup else { return }
         let clean = number.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
+        let cKey = storageCustomerKey(for: c)
         let order = CustomerOrder(id: "ord_\(UUID().uuidString.prefix(8))", number: clean, placedAt: placedAtIso, shipping: .pending)
-        ordersByCustomer[c.customerId, default: []].insert(order, at: 0)
-        logActivity(customerId: c.customerId, category: "order", text: "登记订单 \(clean)（待发货）")
+        ordersByCustomer[cKey, default: []].insert(order, at: 0)
+        logActivity(customerId: cKey, category: "order", text: "登记订单 \(clean)（待发货）")
     }
 
     func updateOrderShipping(chatId: String, orderId: String, nextStatus: OrderShippingStatus) {
-        guard let c = chat(by: chatId),
-              let idx = ordersByCustomer[c.customerId]?.firstIndex(where: { $0.id == orderId }) else { return }
+        guard let c = chat(by: chatId) else { return }
+        let cKey = storageCustomerKey(for: c)
+        guard let idx = ordersByCustomer[cKey]?.firstIndex(where: { $0.id == orderId }) else { return }
         let nowIso = DesktopDateHelper.isoString(Date())
-        ordersByCustomer[c.customerId]?[idx].shipping = nextStatus
-        ordersByCustomer[c.customerId]?[idx].history.append(OrderHistoryEntry(shipping: nextStatus, at: nowIso))
-        let num = ordersByCustomer[c.customerId]?[idx].number ?? ""
-        logActivity(customerId: c.customerId, category: "order", text: "订单 \(num) 状态更新为「\(nextStatus.label)」")
+        ordersByCustomer[cKey]?[idx].shipping = nextStatus
+        ordersByCustomer[cKey]?[idx].history.append(OrderHistoryEntry(shipping: nextStatus, at: nowIso))
+        let num = ordersByCustomer[cKey]?[idx].number ?? ""
+        logActivity(customerId: cKey, category: "order", text: "订单 \(num) 状态更新为「\(nextStatus.label)」")
     }
 
     func undoOrderStep(chatId: String, orderId: String) {
-        guard let c = chat(by: chatId),
-              let idx = ordersByCustomer[c.customerId]?.firstIndex(where: { $0.id == orderId }),
-              let hist = ordersByCustomer[c.customerId]?[idx].history, hist.count > 1 else { return }
-        ordersByCustomer[c.customerId]?[idx].history.removeLast()
-        if let prev = ordersByCustomer[c.customerId]?[idx].history.last {
-            ordersByCustomer[c.customerId]?[idx].shipping = prev.shipping
-            let num = ordersByCustomer[c.customerId]?[idx].number ?? ""
-            logActivity(customerId: c.customerId, category: "order", text: "订单 \(num) 撤销上一步，恢复为「\(prev.shipping.label)」")
+        guard let c = chat(by: chatId) else { return }
+        let cKey = storageCustomerKey(for: c)
+        guard let idx = ordersByCustomer[cKey]?.firstIndex(where: { $0.id == orderId }),
+              let hist = ordersByCustomer[cKey]?[idx].history, hist.count > 1 else { return }
+        ordersByCustomer[cKey]?[idx].history.removeLast()
+        if let prev = ordersByCustomer[cKey]?[idx].history.last {
+            ordersByCustomer[cKey]?[idx].shipping = prev.shipping
+            let num = ordersByCustomer[cKey]?[idx].number ?? ""
+            logActivity(customerId: cKey, category: "order", text: "订单 \(num) 撤销上一步，恢复为「\(prev.shipping.label)」")
         }
     }
 
     func removeOrder(chatId: String, orderId: String) {
-        guard let c = chat(by: chatId),
-              let idx = ordersByCustomer[c.customerId]?.firstIndex(where: { $0.id == orderId }) else { return }
-        let num = ordersByCustomer[c.customerId]?[idx].number ?? ""
-        ordersByCustomer[c.customerId]?.remove(at: idx)
-        logActivity(customerId: c.customerId, category: "order", text: "删除登记订单 \(num)")
+        guard let c = chat(by: chatId) else { return }
+        let cKey = storageCustomerKey(for: c)
+        guard let idx = ordersByCustomer[cKey]?.firstIndex(where: { $0.id == orderId }) else { return }
+        let num = ordersByCustomer[cKey]?[idx].number ?? ""
+        ordersByCustomer[cKey]?.remove(at: idx)
+        logActivity(customerId: cKey, category: "order", text: "删除登记订单 \(num)")
     }
 
     // MARK: - Tags, Chat Groups, Chat Flags, Archive Records
@@ -958,7 +1043,7 @@ final class MockWorkspaceStore {
 
     func setCustomerGroups(chatIds: [String], groupIds: [String]) {
         let set = Set(chatIds)
-        for i in directChats.indices where set.contains(directChats[i].chatId) {
+        for i in directChats.indices where set.contains(directChats[i].compositeKey) || set.contains(directChats[i].chatId) {
             directChats[i].groups = groupIds
         }
     }
@@ -984,9 +1069,9 @@ final class MockWorkspaceStore {
 
     func setCustomerTags(chatIds: [String], tagIds: [String]) {
         let set = Set(chatIds)
-        for i in directChats.indices where set.contains(directChats[i].chatId) {
+        for i in directChats.indices where set.contains(directChats[i].compositeKey) || set.contains(directChats[i].chatId) {
             directChats[i].tags = tagIds
-            logActivity(customerId: directChats[i].customerId, category: "profile", text: "更新客户标签（共 \(tagIds.count) 个）")
+            logActivity(customerId: storageCustomerKey(for: directChats[i]), category: "profile", text: "更新客户标签（共 \(tagIds.count) 个）")
         }
     }
 
@@ -1002,7 +1087,8 @@ final class MockWorkspaceStore {
         status: String? = nil,
         canEditGrade: Bool = false
     ) {
-        if let idx = directChats.firstIndex(where: { $0.chatId == chatId }) {
+        if let idx = directChats.firstIndex(where: { $0.compositeKey == chatId || $0.chatId == chatId }) {
+            let cKey = directChats[idx].compositeKey
             if let name, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 directChats[idx].name = name.trimmingCharacters(in: .whitespacesAndNewlines)
             }
@@ -1015,20 +1101,20 @@ final class MockWorkspaceStore {
                 if let status { directChats[idx].status = status }
             }
             if let notes {
-                notesByChat[chatId] = notes
-                logActivity(customerId: directChats[idx].customerId, category: "profile", text: "保存客户沟通备注")
+                notesByChat[cKey] = notes
+                logActivity(customerId: storageCustomerKey(for: directChats[idx]), category: "profile", text: "保存客户沟通备注")
             }
-        } else if let idx = groupChats.firstIndex(where: { $0.chatId == chatId }), let name, !name.isEmpty {
+        } else if let idx = groupChats.firstIndex(where: { $0.compositeKey == chatId || $0.chatId == chatId }), let name, !name.isEmpty {
             groupChats[idx].name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         }
     }
 
     func archiveChatSnapshot(chatId: String, reason: String) {
         guard let c = chat(by: chatId) else { return }
-        let msgs = messagesByChat[chatId] ?? []
+        let msgs = messages(for: c.compositeKey)
         let rec = ArchivedChatRecord(
             id: "rec_\(UUID().uuidString.prefix(8))",
-            chatId: chatId,
+            chatId: c.chatId,
             customerId: c.customerId,
             customerName: c.name,
             reason: reason,
@@ -1038,7 +1124,7 @@ final class MockWorkspaceStore {
             messages: msgs
         )
         archivedRecords.insert(rec, at: 0)
-        logActivity(customerId: c.customerId, category: "archive", text: "移入聊天记录（\(msgs.count) 条消息）· 原因：\(reason)")
+        logActivity(customerId: storageCustomerKey(for: c), category: "archive", text: "移入聊天记录（\(msgs.count) 条消息）· 原因：\(reason)")
     }
 
     // MARK: - Chat & Message Actions
@@ -1081,11 +1167,15 @@ final class MockWorkspaceStore {
         media: ChatMediaInfo? = nil
     ) -> ChatMessage {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-        let acc = chat(by: chatId)?.account ?? waAccounts.first?.account ?? "wa_main"
+        let target = chat(by: chatId)
+        let key = target?.compositeKey ?? chatId
+        let rawChatId = target?.chatId ?? ChatSummary.splitCompositeKey(chatId).chatId
+        let owningSite = target?.site ?? ChatSummary.splitCompositeKey(chatId).site
+        let acc = target?.account ?? waAccounts.first?.account ?? "wa_main"
         let msg = ChatMessage(
             id: "m_\(UUID().uuidString.prefix(8))",
             waId: "wa_\(UUID().uuidString.prefix(8))",
-            chatId: chatId,
+            chatId: rawChatId,
             account: acc,
             side: "out",
             type: type,
@@ -1100,11 +1190,12 @@ final class MockWorkspaceStore {
             hasMedia: media != nil,
             media: media,
             timestampMs: nowMs,
-            at: DesktopDateHelper.isoString(Date())
+            at: DesktopDateHelper.isoString(Date()),
+            site: owningSite
         )
-        messagesByChat[chatId, default: []].append(msg)
+        messagesByChat[key, default: []].append(msg)
         let preview = text.isEmpty ? (media?.kind == "image" ? "[图片]" : "[文件]") : text
-        mutateChat(chatId) {
+        mutateChat(key) {
             $0.lastMessageText = preview
             $0.lastMessageSide = "out"
             $0.lastMessageStatus = "sent"
@@ -1116,40 +1207,44 @@ final class MockWorkspaceStore {
     }
 
     func toggleReaction(chatId: String, messageId: String, emoji: String) {
-        guard var list = messagesByChat[chatId],
+        let key = resolvedChatKey(chatId)
+        guard var list = messagesByChat[key],
               let idx = list.firstIndex(where: { $0.id == messageId }) else { return }
         if let existing = list[idx].reactions.firstIndex(of: emoji) {
             list[idx].reactions.remove(at: existing)
         } else {
             list[idx].reactions.append(emoji)
         }
-        messagesByChat[chatId] = list
+        messagesByChat[key] = list
     }
 
     func toggleMessageStarred(chatId: String, messageIds: [String]) {
-        guard var list = messagesByChat[chatId] else { return }
+        let key = resolvedChatKey(chatId)
+        guard var list = messagesByChat[key] else { return }
         let set = Set(messageIds)
         let targets = list.filter { set.contains($0.id) && $0.status != "revoked" }
         let nextVal = !targets.allSatisfy(\.starred)
         for i in list.indices where set.contains(list[i].id) && list[i].status != "revoked" {
             list[i].starred = nextVal
         }
-        messagesByChat[chatId] = list
+        messagesByChat[key] = list
     }
 
     func editMessage(chatId: String, messageId: String, newText: String) {
-        guard var list = messagesByChat[chatId],
+        let key = resolvedChatKey(chatId)
+        guard var list = messagesByChat[key],
               let idx = list.firstIndex(where: { $0.id == messageId }) else { return }
         list[idx].text = newText
         list[idx].edited = true
-        messagesByChat[chatId] = list
+        messagesByChat[key] = list
         if idx == list.count - 1 {
-            mutateChat(chatId) { $0.lastMessageText = newText }
+            mutateChat(key) { $0.lastMessageText = newText }
         }
     }
 
     func deleteMessages(chatId: String, messageIds: [String], everyone: Bool) {
-        guard var list = messagesByChat[chatId] else { return }
+        let key = resolvedChatKey(chatId)
+        guard var list = messagesByChat[key] else { return }
         let set = Set(messageIds)
         if everyone {
             for i in list.indices where set.contains(list[i].id) && list[i].side == "out" {
@@ -1160,9 +1255,9 @@ final class MockWorkspaceStore {
         } else {
             list.removeAll { set.contains($0.id) }
         }
-        messagesByChat[chatId] = list
+        messagesByChat[key] = list
         if let last = list.last {
-            mutateChat(chatId) {
+            mutateChat(key) {
                 $0.lastMessageText = last.text
                 $0.lastMessageSide = last.side
                 $0.lastMessageStatus = last.status
@@ -1171,7 +1266,7 @@ final class MockWorkspaceStore {
     }
 
     func forwardMessages(fromChatId: String, messageIds: [String], toChatIds: [String]) {
-        let originals = (messagesByChat[fromChatId] ?? []).filter { messageIds.contains($0.id) && $0.status != "revoked" }
+        let originals = messages(for: fromChatId).filter { messageIds.contains($0.id) && $0.status != "revoked" }
         guard !originals.isEmpty else { return }
         for targetId in toChatIds {
             for orig in originals {
@@ -1187,7 +1282,8 @@ final class MockWorkspaceStore {
     }
 
     func transcribeVoice(chatId: String, messageId: String) -> String {
-        guard var list = messagesByChat[chatId],
+        let key = resolvedChatKey(chatId)
+        guard var list = messagesByChat[key],
               let idx = list.firstIndex(where: { $0.id == messageId }) else { return "" }
         let transcript = list[idx].text.isEmpty
             ? "语音转写：请帮我确认这批货的运费和到货时间，确认好我今天付款。"
@@ -1196,18 +1292,19 @@ final class MockWorkspaceStore {
         if list[idx].translation.isEmpty {
             list[idx].translation = "客户确认运费与交期，满意后今天付款。"
         }
-        messagesByChat[chatId] = list
+        messagesByChat[key] = list
         return transcript
     }
 
     func translateSingleMessage(chatId: String, messageId: String) -> String {
-        guard var list = messagesByChat[chatId],
+        let key = resolvedChatKey(chatId)
+        guard var list = messagesByChat[key],
               let idx = list.firstIndex(where: { $0.id == messageId }) else { return "" }
         if !list[idx].translation.isEmpty { return list[idx].translation }
         let translated = "[译文] \(list[idx].text)"
         list[idx].translation = translated
         list[idx].translatedTo = "zh"
-        messagesByChat[chatId] = list
+        messagesByChat[key] = list
         return translated
     }
 
@@ -1218,16 +1315,22 @@ final class MockWorkspaceStore {
         language: String,
         country: String,
         source: String,
-        demand: String
+        demand: String,
+        site: String = ""
     ) -> ChatSummary {
+        let cleanSite = site.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let digits = phone.filter(\.isNumber)
         let chatId = "\(digits)@c.us"
-        if let existing = directChats.first(where: { $0.chatId == chatId || $0.phone.filter(\.isNumber) == digits }) {
+        if let existing = directChats.first(where: {
+            (cleanSite.isEmpty || $0.site.isEmpty || $0.site == cleanSite)
+                && ($0.chatId == chatId || $0.phone.filter(\.isNumber) == digits)
+        }) {
             return existing
         }
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         let displayName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? phone : name.trimmingCharacters(in: .whitespacesAndNewlines)
         let newChat = ChatSummary(
+            site: cleanSite,
             chatId: chatId,
             customerId: "c_\(digits.suffix(6))",
             account: accountId.isEmpty ? (waAccounts.first?.account ?? "wa_main") : accountId,
@@ -1254,10 +1357,10 @@ final class MockWorkspaceStore {
             avatarUrl: ""
         )
         directChats.insert(newChat, at: 0)
-        countryByChat[chatId] = country
-        if !demand.isEmpty { notesByChat[chatId] = "初步需求：\(demand)" }
-        messagesByChat[chatId] = []
-        logActivity(customerId: newChat.customerId, category: "profile", text: "新建客户档案（来源：\(source)）")
+        countryByChat[newChat.compositeKey] = country
+        if !demand.isEmpty { notesByChat[newChat.compositeKey] = "初步需求：\(demand)" }
+        messagesByChat[newChat.compositeKey] = []
+        logActivity(customerId: storageCustomerKey(for: newChat), category: "profile", text: "新建客户档案（来源：\(source)）")
         return newChat
     }
 
@@ -1266,7 +1369,7 @@ final class MockWorkspaceStore {
     func resolvePersona(for chat: ChatSummary) -> AIPersonaItem? {
         if chat.aiPersona == "none" { return nil }
         if !chat.aiPersona.isEmpty, let exact = personas.first(where: { $0.id == chat.aiPersona }) { return exact }
-        if let accDef = accountDefaultPersonas[chat.account] {
+        if let accDef = accountDefaultPersonas[chat.accountKey] ?? accountDefaultPersonas[chat.account] {
             if accDef == "none" { return nil }
             if let hit = personas.first(where: { $0.id == accDef }) { return hit }
         }
@@ -1278,18 +1381,26 @@ final class MockWorkspaceStore {
     private func filterAndSort(_ list: [ChatSummary], search: String, accountFilter: String) -> [ChatSummary] {
         let q = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let filtered = list.filter { chat in
-            if accountFilter != "all" && !accountFilter.isEmpty && chat.account != accountFilter {
-                return false
+            if accountFilter != "all" && !accountFilter.isEmpty {
+                if accountFilter.hasPrefix("site:") {
+                    let targetSite = String(accountFilter.dropFirst(5)).lowercased()
+                    if chat.site != targetSite { return false }
+                } else if accountFilter.contains("::") {
+                    if chat.accountKey != accountFilter { return false }
+                } else if chat.account != accountFilter {
+                    return false
+                }
             }
             guard !q.isEmpty else { return true }
             if chat.name.lowercased().contains(q)
                 || chat.phone.lowercased().contains(q)
+                || chat.site.lowercased().contains(q)
                 || chat.lastMessageText.lowercased().contains(q)
                 || chat.tags.contains(where: { tagName(for: $0).lowercased().contains(q) }) {
                 return true
             }
             // Match desktop: search inside message history too!
-            return (messagesByChat[chat.chatId] ?? []).contains {
+            return messages(for: chat.compositeKey).contains {
                 $0.text.lowercased().contains(q) || $0.translation.lowercased().contains(q)
             }
         }
@@ -1299,10 +1410,10 @@ final class MockWorkspaceStore {
         }
     }
 
-    private func mutateChat(_ chatId: String, _ mutation: (inout ChatSummary) -> Void) {
-        if let idx = directChats.firstIndex(where: { $0.chatId == chatId }) {
+    private func mutateChat(_ key: String, _ mutation: (inout ChatSummary) -> Void) {
+        if let idx = directChats.firstIndex(where: { $0.compositeKey == key || $0.chatId == key }) {
             mutation(&directChats[idx])
-        } else if let idx = groupChats.firstIndex(where: { $0.chatId == chatId }) {
+        } else if let idx = groupChats.firstIndex(where: { $0.compositeKey == key || $0.chatId == key }) {
             mutation(&groupChats[idx])
         }
     }

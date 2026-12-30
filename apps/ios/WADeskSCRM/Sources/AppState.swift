@@ -54,9 +54,19 @@ final class AppState {
     var pushRegistered: Bool = false
     var sseConnected: Bool = false
     var lastEventSeq: Int = 0
+    var cursorsBySite: [String: Int] = [:]
+    var siteStatuses: [MultiSiteHealthStatus] = []
     var storeRevision: Int = 0
     var foregroundResumeNonce: Int = 0
     var chatSyncSignalByChat: [String: Int] = [:]
+
+    var boundSites: [String] {
+        session?.effectiveSites ?? []
+    }
+
+    var isMultiSiteSession: Bool {
+        boundSites.count > 1
+    }
 
     // Desktop-aligned workspace state
     var selectedAccountFilter: String = "all"
@@ -153,9 +163,10 @@ final class AppState {
         }
         NotificationCenter.default.addObserver(forName: .waDeskDidOpenChatFromPush, object: nil, queue: .main) { [weak self] note in
             guard let chatId = note.userInfo?["chatId"] as? String else { return }
+            let site = note.userInfo?["site"] as? String ?? ""
             Task { @MainActor [weak self] in
                 _ = PushDeepLinkInbox.shared.consume()
-                self?.openChatFromPush(chatId)
+                self?.openChatFromPush(chatId, site: site)
             }
         }
         NotificationCenter.default.addObserver(forName: .waDeskDidOpenEmailFromPush, object: nil, queue: .main) { [weak self] note in
@@ -181,8 +192,9 @@ final class AppState {
         }
         NotificationCenter.default.addObserver(forName: .waDeskDidReceiveForegroundChatPush, object: nil, queue: .main) { [weak self] note in
             let chatId = note.userInfo?["chatId"] as? String ?? ""
+            let site = note.userInfo?["site"] as? String ?? ""
             Task { @MainActor [weak self] in
-                await self?.handleForegroundChatPush(chatId: chatId)
+                await self?.handleForegroundChatPush(chatId: chatId, site: site)
             }
         }
         NotificationCenter.default.addObserver(forName: .waDeskDidReceiveAppUpdatePush, object: nil, queue: .main) { [weak self] note in
@@ -202,8 +214,8 @@ final class AppState {
 
     func applyBufferedDeepLink(_ link: PushDeepLink) {
         switch link {
-        case let .chat(chatId):
-            openChatFromPush(chatId)
+        case let .chat(site, chatId):
+            openChatFromPush(chatId, site: site)
         case let .emailThread(threadId):
             openEmailThreadFromNotification(threadId)
         case .systemNotifications:
@@ -326,16 +338,17 @@ final class AppState {
 
             // Pre-warm cached avatars from SSD into RAM immediately during the 1.75s splash animation
             if !directChats.isEmpty {
-                let topAvatarPaths = Array(directChats.prefix(16).map(\.avatarUrl))
+                let topChats = Array(directChats.prefix(16))
                 Task { @MainActor [weak self] in
-                    await self?.prewarmAvatarImages(paths: topAvatarPaths)
+                    await self?.prewarmAvatarImages(chats: topChats)
                 }
             }
 
-            // Check app version / 11:00-13:00 force-update window concurrently during the 2.0s splash
+            // Check app version / force-update AND refresh authorized multi-site membership concurrently
             Task { @MainActor [weak self] in
                 await self?.refreshVersionStatus(force: true)
             }
+            let sitesChanged = await syncAuthorizedSitesFromServer()
 
             // Two-stage preload during splash:
             // Stage 1 (critical path): gets 100% of initial HTTP/2 bandwidth so direct chats + groups + WA status
@@ -352,10 +365,27 @@ final class AppState {
                 await self.requestPushPermissionAndRegister()
                 self.liveActivityManager.startObservingTokens(api: self.api)
                 await self.refreshTodaySalesLiveActivity(forceStart: false)
+                if sitesChanged {
+                    self.persistColdStartSnapshot()
+                }
             }
             return
         }
         await refreshVersionStatus(force: true)
+    }
+
+    /// Refreshes the user's server-assigned sub-site list from `/api/mobile/auth/me` so supervisor multi-site
+    /// binding updates take effect immediately without forcing the agent to log out.
+    @discardableResult
+    func syncAuthorizedSitesFromServer() async -> Bool {
+        guard var cur = session else { return false }
+        guard let me = try? await api.fetchMe() else { return false }
+        let serverSites = me.sites.isEmpty ? (cur.site.isEmpty ? [] : [cur.site]) : me.sites
+        guard serverSites != cur.effectiveSites else { return false }
+        cur.sites = serverSites
+        session = cur
+        try? keychain.saveSession(cur)
+        return true
     }
 
     func login(username: String, password: String) async {
@@ -364,7 +394,14 @@ final class AppState {
         defer { isBusy = false }
         do {
             let res = try await api.login(username: username.trimmingCharacters(in: .whitespacesAndNewlines), password: password)
-            let stored = StoredSession(token: res.token, site: res.site, username: res.user.username, displayName: res.user.name, role: res.user.role)
+            let stored = StoredSession(
+                token: res.token,
+                site: res.site,
+                sites: res.effectiveSites,
+                username: res.user.username,
+                displayName: res.user.name,
+                role: res.user.role
+            )
             try keychain.saveSession(stored)
             deferredWarmupTask?.cancel()
             prewarmMessagesTask?.cancel()
@@ -372,6 +409,8 @@ final class AppState {
             cachedChatMetaById.removeAll()
             cachedEmailDetailById.removeAll()
             cachedCustomer360ByKey.removeAll()
+            cursorsBySite.removeAll()
+            siteStatuses = []
             crmCustomers = []
             crmTodosActive = []
             crmTodosResolved = []
@@ -396,11 +435,45 @@ final class AppState {
         }
     }
 
+    private func fetchChatsForCurrentScope(tab: String, query: String = "", limit: Int, timeout: TimeInterval) async throws -> ChatListResponse {
+        if isMultiSiteSession {
+            return try await api.fetchMultiChats(tab: tab, query: query, limit: max(limit, 800), timeout: timeout)
+        }
+        return try await api.fetchChats(tab: tab, query: query, limit: limit, timeout: timeout)
+    }
+
+    private func fetchWAStatusForCurrentScope() async throws -> [WAAccountStatus] {
+        if isMultiSiteSession {
+            return try await api.fetchMultiWAStatus()
+        }
+        return try await api.fetchWAStatus()
+    }
+
+    private func fetchWorkspaceMetaForCurrentScope() async throws -> MobileAPIClient.MobileWorkspaceMeta {
+        if isMultiSiteSession {
+            return try await api.fetchMultiWorkspaceMeta()
+        }
+        return try await api.fetchWorkspaceMeta()
+    }
+
     private func fetchChatsResult(tab: String, limit: Int, timeout: TimeInterval) async -> Result<ChatListResponse, Error> {
         do {
-            return .success(try await api.fetchChats(tab: tab, query: "", limit: limit, timeout: timeout))
+            return .success(try await fetchChatsForCurrentScope(tab: tab, query: "", limit: limit, timeout: timeout))
         } catch {
             return .failure(error)
+        }
+    }
+
+    private func absorbMultiSiteMeta(from res: ChatListResponse) {
+        if let cursors = res.cursorsBySite, !cursors.isEmpty {
+            for (sid, seq) in cursors {
+                cursorsBySite[sid] = max(cursorsBySite[sid] ?? 0, seq)
+            }
+        } else if !res.site.isEmpty && res.site != "master" {
+            cursorsBySite[res.site] = max(cursorsBySite[res.site] ?? 0, res.lastEventSeq)
+        }
+        if let statuses = res.siteStatuses, !statuses.isEmpty {
+            siteStatuses = statuses
         }
     }
 
@@ -413,29 +486,32 @@ final class AppState {
 
         async let directReq = fetchChatsResult(tab: "all", limit: 500, timeout: 15)
         async let groupsReq = fetchChatsResult(tab: "groups", limit: 200, timeout: 15)
-        async let waStatusReq: [WAAccountStatus]? = try? await api.fetchWAStatus()
+        async let waStatusReq: [WAAccountStatus]? = try? await fetchWAStatusForCurrentScope()
 
         // Apply direct chats immediately as soon as the primary request completes — never wait for groups/archived/catalog!
         switch await directReq {
         case let .success(dRes):
+            absorbMultiSiteMeta(from: dRes)
+            let fallbackSite = isMultiSiteSession ? "" : (dRes.site.isEmpty ? (session?.site ?? "") : dRes.site)
             if let chatAccs = dRes.accounts, !chatAccs.isEmpty {
-                configuredAccounts = chatAccs
+                configuredAccounts = fallbackSite.isEmpty ? chatAccs : chatAccs.map { $0.withSite(fallbackSite) }
                 rebuildMergedAccounts(notify: false)
             }
             if let chatTags = dRes.tags, !chatTags.isEmpty {
                 mockStore.mergeOnlineTags(chatTags)
             }
-            mockStore.hydrateOnlineDirectChatsPreservingArchived(dRes.chats)
+            let stampedDirect = fallbackSite.isEmpty ? dRes.chats : dRes.chats.map { $0.withSite(fallbackSite) }
+            mockStore.hydrateOnlineDirectChatsPreservingArchived(stampedDirect)
             directUnreadCount = dRes.directUnreadCount
             lastEventSeq = max(lastEventSeq, dRes.lastEventSeq)
             errorMessage = nil
             syncFromMockStore()
             persistColdStartSnapshot()
 
-            let topAvatarPaths = Array(dRes.chats.prefix(16).map(\.avatarUrl))
-            let topChatsToWarm = Array(dRes.chats.prefix(8))
+            let topChatsForAvatars = Array(stampedDirect.prefix(16))
+            let topChatsToWarm = Array(stampedDirect.prefix(8))
             Task { @MainActor [weak self] in
-                await self?.prewarmAvatarImages(paths: topAvatarPaths)
+                await self?.prewarmAvatarImages(chats: topChatsForAvatars)
             }
             prewarmMessagesTask?.cancel()
             prewarmMessagesTask = Task { @MainActor [weak self] in
@@ -453,7 +529,10 @@ final class AppState {
 
         var needsCommit = false
         if case let .success(gRes) = await groupsReq {
-            mockStore.hydrateOnlineGroupChats(gRes.chats)
+            absorbMultiSiteMeta(from: gRes)
+            let fallbackSite = isMultiSiteSession ? "" : (gRes.site.isEmpty ? (session?.site ?? "") : gRes.site)
+            let stampedGroups = fallbackSite.isEmpty ? gRes.chats : gRes.chats.map { $0.withSite(fallbackSite) }
+            mockStore.hydrateOnlineGroupChats(stampedGroups)
             groupUnreadCount = gRes.groupUnreadCount
             lastEventSeq = max(lastEventSeq, gRes.lastEventSeq)
             needsCommit = true
@@ -474,7 +553,7 @@ final class AppState {
     /// Stage 2 background warmup: archived chats, CRM workspace metadata, scripts/materials, catalog, notifications, emails, V2 todos & customers.
     private func hydrateStageTwoDeferredWorkspace() async {
         guard session != nil else { return }
-        async let archivedTask: ChatListResponse? = try? await api.fetchChats(tab: "archived", query: "", limit: 200, timeout: 20)
+        async let archivedTask: ChatListResponse? = try? await fetchChatsForCurrentScope(tab: "archived", query: "", limit: 200, timeout: 20)
         async let wsTask: Void = syncOnlineWorkspace()
         async let catTask: Void = syncCatalog(force: false)
         async let notifTask: Void = refreshNotifications(status: "pending", silent: true)
@@ -483,7 +562,9 @@ final class AppState {
         async let custsTask: Void = refreshCRMCustomers(silent: true)
 
         if let aRes = await archivedTask {
-            mockStore.hydrateOnlineArchivedChats(aRes.chats)
+            let fallbackSite = isMultiSiteSession ? "" : (aRes.site.isEmpty ? (session?.site ?? "") : aRes.site)
+            let stampedArchived = fallbackSite.isEmpty ? aRes.chats : aRes.chats.map { $0.withSite(fallbackSite) }
+            mockStore.hydrateOnlineArchivedChats(stampedArchived)
             syncFromMockStore()
         }
         _ = await (wsTask, catTask, notifTask, emailTask, todosTask, custsTask)
@@ -527,6 +608,7 @@ final class AppState {
             crmTodosActive = snap.crmTodosActive
         }
         lastEventSeq = snap.lastEventSeq
+        cursorsBySite = snap.cursorsBySite
         hydratedFromDiskCache = true
         syncFromMockStore()
     }
@@ -536,6 +618,7 @@ final class AppState {
         guard !directChats.isEmpty || !groupChats.isEmpty || !archivedDirectChats.isEmpty || !emailThreads.isEmpty || !crmCustomers.isEmpty else { return }
         let snap = WorkspaceColdStartSnapshot(
             site: session.site,
+            sites: session.effectiveSites,
             username: session.username,
             directChats: Array(directChats.prefix(250)),
             archivedDirectChats: Array(archivedDirectChats.prefix(100)),
@@ -548,6 +631,7 @@ final class AppState {
             crmNotifPendingCount: crmNotifPendingCount,
             emailCounts: emailCounts,
             lastEventSeq: lastEventSeq,
+            cursorsBySite: cursorsBySite,
             emailThreads: Array(emailThreads.prefix(80)),
             crmNotificationsPending: Array(crmNotificationsPending.prefix(50)),
             crmCustomers: Array(crmCustomers.prefix(500)),
@@ -556,25 +640,51 @@ final class AppState {
         snapshotCache.saveAsync(snap)
     }
 
-    // MARK: - L1 RAM + L2 SSD Per-Chat & Email Message Cache Management
+    // MARK: - L1 RAM + L2 SSD Per-Chat & Email Message Cache Management (Multi-Site Isolated)
+
+    private func resolveCacheSiteAndChatId(for key: String, explicitSite: String? = nil) -> (cacheKey: String, site: String, rawChatId: String) {
+        if let chat = chatById(key) {
+            let s = !chat.site.isEmpty ? chat.site : (explicitSite?.isEmpty == false ? explicitSite! : (session?.site ?? ""))
+            return (chat.compositeKey, s, chat.chatId)
+        }
+        let parts = ChatSummary.splitCompositeKey(key)
+        let s = !parts.site.isEmpty ? parts.site : (explicitSite?.isEmpty == false ? explicitSite! : (session?.site ?? ""))
+        let cKey = ChatSummary.makeCompositeKey(site: s, chatId: parts.chatId)
+        return (cKey, s, parts.chatId)
+    }
 
     /// Synchronously retrieves cached messages from L1 RAM or L2 SSD (~1-3ms) so opening any chat displays immediately at 0ms.
-    func cachedMessagesState(for chatId: String) -> CachedChatMessages? {
-        if let hit = cachedChatMetaById[chatId], !hit.messages.isEmpty {
+    func cachedMessagesState(for chatId: String, site: String? = nil) -> CachedChatMessages? {
+        let info = resolveCacheSiteAndChatId(for: chatId, explicitSite: site)
+        if let hit = cachedChatMetaById[info.cacheKey] ?? cachedChatMetaById[chatId], !hit.messages.isEmpty {
             return hit
         }
-        if let session, let disk = snapshotCache?.loadChatMessages(site: session.site, username: session.username, chatId: chatId), !disk.messages.isEmpty {
-            cachedChatMetaById[chatId] = disk
-            mockStore.hydrateOnlineMessages(chatId: chatId, messages: disk.messages)
-            return disk
+        if let session,
+           let disk = snapshotCache?.loadChatMessages(site: info.site, username: session.username, chatId: info.rawChatId),
+           !disk.messages.isEmpty {
+            let stamped = disk.messages.map { info.site.isEmpty ? $0 : $0.withSite(info.site) }
+            let normalized = CachedChatMessages(
+                site: info.site,
+                username: session.username,
+                chatId: info.rawChatId,
+                messages: stamped,
+                hasMore: disk.hasMore,
+                nextCursor: disk.nextCursor,
+                syncedEventSeq: disk.syncedEventSeq,
+                lastKnownMessageAt: disk.lastKnownMessageAt,
+                savedAtMs: disk.savedAtMs
+            )
+            cachedChatMetaById[info.cacheKey] = normalized
+            mockStore.hydrateOnlineMessages(chatId: info.cacheKey, messages: stamped)
+            return normalized
         }
-        let ramMsgs = mockStore.messages(for: chatId)
+        let ramMsgs = mockStore.messages(for: info.cacheKey)
         if !ramMsgs.isEmpty, let session {
             let maxTs = ramMsgs.map(\.timestampMs).max() ?? 0
             return CachedChatMessages(
-                site: session.site,
+                site: info.site,
                 username: session.username,
-                chatId: chatId,
+                chatId: info.rawChatId,
                 messages: ramMsgs,
                 hasMore: false,
                 nextCursor: nil,
@@ -589,37 +699,42 @@ final class AppState {
     /// Saves messages into L1 RAM (`mockStore` + metadata map) and L2 SSD LRU cache asynchronously.
     func storeChatMessages(
         chatId: String,
+        site: String? = nil,
         messages: [ChatMessage],
         hasMore: Bool,
         nextCursor: Int64?,
         syncedEventSeq: Int? = nil,
         lastKnownMessageAt: Int64? = nil
     ) {
-        mockStore.hydrateOnlineMessages(chatId: chatId, messages: messages)
+        let info = resolveCacheSiteAndChatId(for: chatId, explicitSite: site)
+        let stamped = info.site.isEmpty ? messages : messages.map { $0.withSite(info.site) }
+        mockStore.hydrateOnlineMessages(chatId: info.cacheKey, messages: stamped)
         guard let session else { return }
-        let msgMaxTs = messages.filter { !$0.isHandoffDivider && $0.side != "sys" }.map(\.timestampMs).max() ?? 0
+        let msgMaxTs = stamped.filter { !$0.isHandoffDivider && $0.side != "sys" }.map(\.timestampMs).max() ?? 0
         let effectiveLastAt = max(lastKnownMessageAt ?? 0, msgMaxTs)
+        let siteSeq = cursorsBySite[info.site] ?? lastEventSeq
         let entry = CachedChatMessages(
-            site: session.site,
+            site: info.site,
             username: session.username,
-            chatId: chatId,
-            messages: messages,
+            chatId: info.rawChatId,
+            messages: stamped,
             hasMore: hasMore,
             nextCursor: nextCursor,
-            syncedEventSeq: max(syncedEventSeq ?? lastEventSeq, 0),
+            syncedEventSeq: max(syncedEventSeq ?? siteSeq, 0),
             lastKnownMessageAt: effectiveLastAt
         )
-        cachedChatMetaById[chatId] = entry
+        cachedChatMetaById[info.cacheKey] = entry
         snapshotCache?.saveChatMessagesAsync(entry)
     }
 
     /// Returns true if entering `chat` should hit the server in background; false skips redundant fetches completely!
     func shouldRevalidateChat(_ chat: ChatSummary, cached: CachedChatMessages?) -> Bool {
-        WorkspaceSnapshotCache.shouldRevalidateChat(
+        let currentSeq = cursorsBySite[chat.site] ?? lastEventSeq
+        return WorkspaceSnapshotCache.shouldRevalidateChat(
             cached: cached,
             summaryLastMessageAt: chat.lastMessageAt,
             summaryUnread: chat.unread,
-            currentEventSeq: lastEventSeq
+            currentEventSeq: currentSeq
         )
     }
 
@@ -654,7 +769,7 @@ final class AppState {
     private func prewarmTopChatMessages(chats: [ChatSummary]) async {
         guard session != nil, !chats.isEmpty else { return }
         let staleTargets = chats.filter { chat in
-            let cached = cachedMessagesState(for: chat.chatId)
+            let cached = cachedMessagesState(for: chat.compositeKey, site: chat.site)
             return shouldRevalidateChat(chat, cached: cached)
         }
         guard !staleTargets.isEmpty else { return }
@@ -667,9 +782,9 @@ final class AppState {
                 for chat in batch {
                     group.addTask { [weak self] in
                         guard let self, !Task.isCancelled else { return }
-                        if let res = try? await self.api.fetchMessages(chatId: chat.chatId, limit: 60) {
+                        if let res = try? await self.api.fetchMessages(chatId: chat.chatId, limit: 60, site: chat.site) {
                             await MainActor.run {
-                                let existing = self.cachedMessagesState(for: chat.chatId)
+                                let existing = self.cachedMessagesState(for: chat.compositeKey, site: chat.site)
                                 let merged = WorkspaceSnapshotCache.mergeLatestMessages(
                                     cached: existing?.messages ?? [],
                                     freshLatest: res.messages
@@ -679,11 +794,12 @@ final class AppState {
                                     ? (merged.first?.timestampMs ?? res.nextCursor)
                                     : res.nextCursor
                                 self.storeChatMessages(
-                                    chatId: chat.chatId,
+                                    chatId: chat.compositeKey,
+                                    site: chat.site,
                                     messages: merged,
                                     hasMore: mergedHasMore,
                                     nextCursor: mergedCursor,
-                                    syncedEventSeq: max(self.lastEventSeq, res.lastEventSeq),
+                                    syncedEventSeq: max(self.cursorsBySite[chat.site] ?? self.lastEventSeq, res.lastEventSeq),
                                     lastKnownMessageAt: max(chat.lastMessageAt, res.chat.lastMessageAt)
                                 )
                             }
@@ -727,16 +843,24 @@ final class AppState {
         }
     }
 
-    private func prewarmAvatarImages(paths: [String]) async {
-        let unique = Array(NSOrderedSet(array: paths.filter { !$0.isEmpty && $0.hasPrefix("/api/") }).compactMap { $0 as? String })
-        guard !unique.isEmpty else { return }
+    private func prewarmAvatarImages(chats: [ChatSummary]) async {
+        var seen = Set<String>()
+        var targets: [(path: String, site: String)] = []
+        for c in chats {
+            let resolved = c.resolvedAvatarPath
+            guard !resolved.isEmpty, (resolved.hasPrefix("/api/") || resolved.hasPrefix("/site/")) else { continue }
+            guard !seen.contains(resolved) else { continue }
+            seen.insert(resolved)
+            targets.append((path: resolved, site: c.site))
+        }
+        guard !targets.isEmpty else { return }
         await withTaskGroup(of: Void.self) { group in
-            for path in unique {
+            for item in targets {
                 group.addTask { [weak self] in
                     guard let self else { return }
-                    let key = "avatar_\(path)@160"
+                    let key = "avatar_\(item.path)@160"
                     _ = await self.fetchRemoteImage(cacheKey: key, maxPixelSize: 160) {
-                        try await self.api.fetchBinary(path: path)
+                        try await self.api.fetchBinary(path: item.path, site: item.site)
                     }
                 }
             }
@@ -777,6 +901,8 @@ final class AppState {
         cachedChatMetaById.removeAll()
         cachedEmailDetailById.removeAll()
         cachedCustomer360ByKey.removeAll()
+        cursorsBySite.removeAll()
+        siteStatuses = []
         VoicePlaybackController.shared.stop()
         await api.logout(deviceToken: apnsToken)
         keychain.clearSession()
@@ -838,26 +964,32 @@ final class AppState {
     }
 
     private func fetchChatsBundle(search: String, timeout: TimeInterval) async throws -> FetchedChatsBundle {
-        async let direct = api.fetchChats(tab: "all", query: search, limit: 500, timeout: timeout)
-        async let archived = api.fetchChats(tab: "archived", query: search, limit: 200, timeout: timeout)
-        async let groups = api.fetchChats(tab: "groups", query: search, limit: 200, timeout: timeout)
+        async let direct = fetchChatsForCurrentScope(tab: "all", query: search, limit: 500, timeout: timeout)
+        async let archived = fetchChatsForCurrentScope(tab: "archived", query: search, limit: 200, timeout: timeout)
+        async let groups = fetchChatsForCurrentScope(tab: "groups", query: search, limit: 200, timeout: timeout)
         let (dRes, aRes, gRes) = try await (direct, archived, groups)
         return FetchedChatsBundle(direct: dRes, archived: aRes, groups: gRes)
     }
 
     private func applyFetchedChatsBundle(_ bundle: FetchedChatsBundle, search: String) {
+        absorbMultiSiteMeta(from: bundle.direct)
+        absorbMultiSiteMeta(from: bundle.groups)
+        let fallbackSite = isMultiSiteSession ? "" : (bundle.direct.site.isEmpty ? (session?.site ?? "") : bundle.direct.site)
         if let chatAccs = bundle.direct.accounts, !chatAccs.isEmpty {
-            configuredAccounts = chatAccs
+            configuredAccounts = fallbackSite.isEmpty ? chatAccs : chatAccs.map { $0.withSite(fallbackSite) }
             rebuildMergedAccounts(notify: false)
         }
         if let chatTags = bundle.direct.tags, !chatTags.isEmpty {
             mockStore.mergeOnlineTags(chatTags)
         }
 
+        let directList = fallbackSite.isEmpty ? bundle.direct.chats : bundle.direct.chats.map { $0.withSite(fallbackSite) }
+        let archivedList = fallbackSite.isEmpty ? bundle.archived.chats : bundle.archived.chats.map { $0.withSite(fallbackSite) }
+        let groupList = fallbackSite.isEmpty ? bundle.groups.chats : bundle.groups.chats.map { $0.withSite(fallbackSite) }
         mockStore.hydrateOnlineChats(
-            direct: bundle.direct.chats,
-            archived: bundle.archived.chats,
-            groups: bundle.groups.chats
+            direct: directList,
+            archived: archivedList,
+            groups: groupList
         )
         directUnreadCount = bundle.direct.directUnreadCount
         groupUnreadCount = bundle.groups.groupUnreadCount
@@ -988,7 +1120,7 @@ final class AppState {
 
     func refreshWAStatus() async {
         guard session != nil else { return }
-        if let list = try? await api.fetchWAStatus() {
+        if let list = try? await fetchWAStatusForCurrentScope() {
             liveStatusAccounts = list
             rebuildMergedAccounts()
         }
@@ -996,14 +1128,19 @@ final class AppState {
 
     private func rebuildMergedAccounts(notify: Bool = true) {
         var order: [String] = []
-        var byId: [String: WAAccountStatus] = [:]
+        var byKey: [String: WAAccountStatus] = [:]
+        let defaultSite = isMultiSiteSession ? "" : (session?.site ?? "")
 
-        for acc in configuredAccounts where !acc.account.isEmpty {
-            if byId[acc.account] == nil { order.append(acc.account) }
-            byId[acc.account] = acc
+        for rawAcc in configuredAccounts where !rawAcc.account.isEmpty {
+            let acc = defaultSite.isEmpty ? rawAcc : rawAcc.withSite(defaultSite)
+            let key = acc.accountKey
+            if byKey[key] == nil { order.append(key) }
+            byKey[key] = acc
         }
-        for live in liveStatusAccounts where !live.account.isEmpty {
-            if let existing = byId[live.account] {
+        for rawLive in liveStatusAccounts where !rawLive.account.isEmpty {
+            let live = defaultSite.isEmpty ? rawLive : rawLive.withSite(defaultSite)
+            let key = live.accountKey
+            if let existing = byKey[key] {
                 let bestName = !existing.name.isEmpty && existing.name != existing.account
                     ? existing.name
                     : (!live.name.isEmpty ? live.name : existing.name)
@@ -1011,7 +1148,8 @@ final class AppState {
                 let normalizedPhone = (!rawPhone.isEmpty && !rawPhone.hasPrefix("+") && rawPhone.allSatisfy(\.isNumber))
                     ? "+\(rawPhone)"
                     : rawPhone
-                byId[live.account] = WAAccountStatus(
+                byKey[key] = WAAccountStatus(
+                    site: !live.site.isEmpty ? live.site : existing.site,
                     account: live.account,
                     state: live.state,
                     phone: normalizedPhone,
@@ -1019,11 +1157,12 @@ final class AppState {
                     restricted: live.restricted
                 )
             } else {
-                order.append(live.account)
+                order.append(key)
                 let normalizedPhone = (!live.phone.isEmpty && !live.phone.hasPrefix("+") && live.phone.allSatisfy(\.isNumber))
-                    ? "+\(live.phone)"
+                    ? "+\(rawPhoneNormalized(live.phone))"
                     : live.phone
-                byId[live.account] = WAAccountStatus(
+                byKey[key] = WAAccountStatus(
+                    site: live.site,
                     account: live.account,
                     state: live.state,
                     phone: normalizedPhone,
@@ -1033,15 +1172,39 @@ final class AppState {
             }
         }
 
-        let merged = order.compactMap { byId[$0] }
+        let merged = order.compactMap { byKey[$0] }
         mockStore.hydrateOnlineAccounts(merged)
         waAccounts = merged
-        if selectedAccountFilter != "all" && !merged.contains(where: { $0.account == selectedAccountFilter }) {
-            selectedAccountFilter = "all"
+        if selectedAccountFilter != "all" {
+            let validSite = selectedAccountFilter.hasPrefix("site:") && boundSites.contains(String(selectedAccountFilter.dropFirst(5)))
+            let validAcc = merged.contains(where: { $0.accountKey == selectedAccountFilter || $0.account == selectedAccountFilter })
+            if !validSite && !validAcc {
+                selectedAccountFilter = "all"
+            }
         }
         if notify {
             storeRevision &+= 1
         }
+    }
+
+    private func rawPhoneNormalized(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Returns non-shared tag definitions that should be lazily ensured on secondary sub-sites when assigning tags (A4 unified tag口径).
+    func ensureTagDefs(for tagIds: [String]) -> [CustomerTagDef]? {
+        guard isMultiSiteSession else { return nil }
+        let wanted = Set(tagIds)
+        let defs = mockStore.tagDefs.filter { !$0.shared && wanted.contains($0.id) }
+        return defs.isEmpty ? nil : defs
+    }
+
+    /// Returns chat group definitions that should be lazily ensured on secondary sub-sites when assigning groups (A4 unified group口径).
+    func ensureChatGroupDefs(for groupIds: [String]) -> [ChatGroupDef]? {
+        guard isMultiSiteSession else { return nil }
+        let wanted = Set(groupIds)
+        let defs = mockStore.chatGroups.filter { wanted.contains($0.id) }
+        return defs.isEmpty ? nil : defs
     }
 
     /// Re-projects the in-memory live online workspace cache (after server hydration or optimistic writes).
@@ -1061,7 +1224,7 @@ final class AppState {
         guard let session else { return }
         mockStore.hydrateOnlineIdentity(site: session.site, displayName: session.displayName)
 
-        async let metaTask = try? api.fetchWorkspaceMeta()
+        async let metaTask = try? fetchWorkspaceMetaForCurrentScope()
         async let sharedTask = try? api.fetchSharedAssets()
         async let scriptsTask = try? api.fetchScriptsLibrary()
         async let matsTask = try? api.fetchMaterialsLibrary()
@@ -1070,8 +1233,12 @@ final class AppState {
         let shared = await sharedTask
 
         if let meta {
+            if !meta.siteStatuses.isEmpty {
+                siteStatuses = meta.siteStatuses
+            }
             if !meta.accounts.isEmpty {
-                configuredAccounts = meta.accounts
+                let fallbackSite = isMultiSiteSession ? "" : (meta.site.isEmpty ? session.site : meta.site)
+                configuredAccounts = fallbackSite.isEmpty ? meta.accounts : meta.accounts.map { $0.withSite(fallbackSite) }
                 rebuildMergedAccounts()
             }
 
@@ -1259,6 +1426,9 @@ final class AppState {
         }
         lastForegroundSyncAt = now
 
+        // Silently pick up any supervisor multi-site binding changes before reconnecting SSE!
+        _ = await syncAuthorizedSitesFromServer()
+
         // Restart clean SSE stream and nudge any open ChatDetailView to fetch fresh messages immediately.
         startLiveSSE()
         foregroundResumeNonce &+= 1
@@ -1279,7 +1449,14 @@ final class AppState {
         do {
             let summary = try await api.fetchTodaySalesSummary(tzOffsetMinutes: 480)
             todaySalesSummary = summary
-            let siteLabel = session.role == "admin" || session.role == "supervisor" ? "全站汇总" : session.site
+            let siteLabel: String
+            if session.role == "admin" || session.role == "supervisor" {
+                siteLabel = "全站汇总"
+            } else if session.isMultiSite {
+                siteLabel = session.displayName.isEmpty ? session.site : session.displayName
+            } else {
+                siteLabel = session.site
+            }
             return await liveActivityManager.sync(summary: summary, siteLabel: siteLabel, forceStart: forceStart)
         } catch {
             return false
@@ -1312,10 +1489,12 @@ final class AppState {
         }
     }
 
-    func handleForegroundChatPush(chatId: String) async {
+    func handleForegroundChatPush(chatId: String, site: String = "") async {
         guard session != nil else { return }
         if !chatId.isEmpty {
-            bumpChatSyncSignal(chatId: chatId)
+            let key = ChatSummary.makeCompositeKey(site: site, chatId: chatId)
+            bumpChatSyncSignal(chatId: key)
+            if key != chatId { bumpChatSyncSignal(chatId: chatId) }
         } else {
             foregroundResumeNonce &+= 1
         }
@@ -1333,7 +1512,9 @@ final class AppState {
             while !Task.isCancelled {
                 do {
                     sseConnected = true
-                    let stream = await api.streamEvents(after: lastEventSeq)
+                    let stream = isMultiSiteSession
+                        ? await api.streamMultiEvents(cursorsBySite: cursorsBySite)
+                        : await api.streamEvents(after: lastEventSeq)
                     for try await event in stream {
                         if Task.isCancelled { break }
                         handleIncomingSSEEvent(event)
@@ -1358,15 +1539,32 @@ final class AppState {
             if let cursor = obj["cursor"] as? Int, cursor > lastEventSeq {
                 lastEventSeq = cursor
             }
+            if let cursors = obj["cursors"] as? [String: Int] {
+                for (sid, cur) in cursors {
+                    cursorsBySite[sid] = max(cursorsBySite[sid] ?? 0, cur)
+                }
+            }
+            return
+        }
+        if event.event == "site_ready" {
+            if let sid = obj["site"] as? String, !sid.isEmpty, let cur = obj["cursor"] as? Int {
+                cursorsBySite[sid.lowercased()] = max(cursorsBySite[sid.lowercased()] ?? 0, cur)
+            }
             return
         }
         guard event.event == "wa" else { return }
+        let evSite = (obj["site"] as? String ?? session?.site ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if let seq = obj["seq"] as? Int {
+            if !evSite.isEmpty {
+                cursorsBySite[evSite] = max(cursorsBySite[evSite] ?? 0, seq)
+            }
             lastEventSeq = max(lastEventSeq, seq)
         }
         let chatId = (obj["chat"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if !chatId.isEmpty {
-            bumpChatSyncSignal(chatId: chatId)
+            let key = ChatSummary.makeCompositeKey(site: evSite, chatId: chatId)
+            bumpChatSyncSignal(chatId: key)
+            if key != chatId { bumpChatSyncSignal(chatId: chatId) }
         } else {
             foregroundResumeNonce &+= 1
         }
@@ -1397,7 +1595,7 @@ final class AppState {
         guard let chat = chatById(chatId) else { return }
         let nextUnread = chat.unread == 0
         let unreadNum = nextUnread ? 1 : 0
-        mockStore.toggleUnread(chatId: chatId)
+        mockStore.toggleUnread(chatId: chat.compositeKey)
         syncFromMockStore()
         recomputeLocalUnreadCounts()
         syncAppIconBadge()
@@ -1405,14 +1603,14 @@ final class AppState {
         Task {
             var waSynced = false
             do {
-                try await api.markRead(account: chat.account, chatId: chat.chatId, unread: nextUnread)
+                try await api.markRead(account: chat.account, chatId: chat.chatId, unread: nextUnread, site: chat.site)
                 waSynced = true
             } catch {
                 waSynced = false
             }
             var docSynced = false
             do {
-                try await api.patchCustomer(chatId: chat.chatId, unread: unreadNum)
+                try await api.patchCustomer(chatId: chat.chatId, unread: unreadNum, site: chat.site)
                 docSynced = true
             } catch {
                 docSynced = false
@@ -1430,10 +1628,10 @@ final class AppState {
     func togglePin(chatId: String) {
         guard let chat = chatById(chatId) else { return }
         let nextPinned = !chat.pinned
-        mockStore.togglePinned(chatId: chatId)
+        mockStore.togglePinned(chatId: chat.compositeKey)
         syncFromMockStore()
         Task {
-            try? await api.setPinned(account: chat.account, chatId: chat.chatId, pinned: nextPinned)
+            try? await api.setPinned(account: chat.account, chatId: chat.chatId, pinned: nextPinned, site: chat.site)
             await refreshAllChats()
         }
     }
@@ -1441,10 +1639,10 @@ final class AppState {
     func toggleStar(chatId: String) {
         guard let chat = chatById(chatId) else { return }
         let nextStar = !chat.star
-        mockStore.toggleStar(chatId: chatId)
+        mockStore.toggleStar(chatId: chat.compositeKey)
         syncFromMockStore()
         Task {
-            try? await api.patchCustomer(chatId: chat.chatId, star: nextStar)
+            try? await api.patchCustomer(chatId: chat.chatId, star: nextStar, site: chat.site)
             await refreshAllChats()
         }
     }
@@ -1452,10 +1650,10 @@ final class AppState {
     func toggleMute(chatId: String) {
         guard let chat = chatById(chatId) else { return }
         let nextMuted = !chat.muted
-        mockStore.toggleMuted(chatId: chatId)
+        mockStore.toggleMuted(chatId: chat.compositeKey)
         syncFromMockStore()
         Task {
-            try? await api.setMuted(account: chat.account, chatId: chat.chatId, muted: nextMuted)
+            try? await api.setMuted(account: chat.account, chatId: chat.chatId, muted: nextMuted, site: chat.site)
             await refreshAllChats()
         }
     }
@@ -1463,24 +1661,24 @@ final class AppState {
     func toggleArchived(chatId: String) {
         guard let chat = chatById(chatId) else { return }
         let nextArchived = !chat.archived
-        mockStore.toggleArchived(chatId: chatId)
+        mockStore.toggleArchived(chatId: chat.compositeKey)
         syncFromMockStore()
         Task {
-            try? await api.setArchived(account: chat.account, chatId: chat.chatId, archived: nextArchived)
+            try? await api.setArchived(account: chat.account, chatId: chat.chatId, archived: nextArchived, site: chat.site)
             await refreshAllChats()
         }
     }
 
     func markChatRead(chatId: String) {
         guard let chat = chatById(chatId), chat.unread > 0 else { return }
-        mockStore.markRead(chatId: chatId)
+        mockStore.markRead(chatId: chat.compositeKey)
         syncFromMockStore()
         recomputeLocalUnreadCounts()
         syncAppIconBadge()
         persistColdStartSnapshot()
         Task {
-            _ = try? await api.markRead(account: chat.account, chatId: chat.chatId, unread: false)
-            _ = try? await api.patchCustomer(chatId: chat.chatId, unread: 0)
+            _ = try? await api.markRead(account: chat.account, chatId: chat.chatId, unread: false, site: chat.site)
+            _ = try? await api.patchCustomer(chatId: chat.chatId, unread: 0, site: chat.site)
             await refreshAllChats()
             syncAppIconBadge()
         }
@@ -1828,17 +2026,23 @@ final class AppState {
     }
 
     /// Finds matching local WhatsApp chat by customerId, chatId, or normalized phone digits and navigates to it.
-    func openChatForCRMCustomer(customerId: String, phone: String) -> Bool {
-        if !customerId.isEmpty, let byCid = mockStore.chat(byCustomerId: customerId) {
-            openChatFromPush(byCid.chatId)
+    func openChatForCRMCustomer(customerId: String, phone: String, site: String = "") -> Bool {
+        if !customerId.isEmpty, let byCid = mockStore.chat(byCustomerId: customerId, site: site) {
+            openChatFromPush(byCid.chatId, site: byCid.site)
             return true
         }
         let digits = phone.filter(\.isNumber)
         if digits.count >= 7 {
-            if let hit = mockStore.allDirectUnfiltered().first(where: {
+            let pool = mockStore.allDirectUnfiltered()
+            if !site.isEmpty,
+               let exact = pool.first(where: { $0.site == site.lowercased() && ($0.phone.filter(\.isNumber) == digits || $0.chatId.hasPrefix(digits)) }) {
+                openChatFromPush(exact.chatId, site: exact.site)
+                return true
+            }
+            if let hit = pool.first(where: {
                 $0.phone.filter(\.isNumber) == digits || $0.chatId.hasPrefix(digits)
             }) {
-                openChatFromPush(hit.chatId)
+                openChatFromPush(hit.chatId, site: hit.site)
                 return true
             }
         }
@@ -1857,15 +2061,18 @@ final class AppState {
         selectedTab = 0
     }
 
-    func openChatFromPush(_ chatId: String) {
-        if chatId.hasSuffix("@g.us") || groupChats.contains(where: { $0.chatId == chatId }) {
+    func openChatFromPush(_ chatId: String, site: String = "") {
+        let cleanSite = site.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let key = ChatSummary.makeCompositeKey(site: cleanSite, chatId: chatId)
+        if chatId.hasSuffix("@g.us") || groupChats.contains(where: { $0.compositeKey == key || $0.chatId == chatId }) {
             selectedTab = 1
         } else {
             selectedTab = 0
         }
-        pendingDeepLinkChatId = chatId
+        pendingDeepLinkChatId = key
         activeBanner = nil
-        bumpChatSyncSignal(chatId: chatId)
+        bumpChatSyncSignal(chatId: key)
+        if key != chatId { bumpChatSyncSignal(chatId: chatId) }
         if session != nil {
             Task { @MainActor [weak self] in
                 await self?.refreshAllChats(timeout: 15)
@@ -1873,21 +2080,23 @@ final class AppState {
         }
     }
 
-    func openChatWithPrefilledDraft(_ chatId: String, text: String) {
-        pendingComposerDraftByChat[chatId] = text
-        openChatFromPush(chatId)
+    func openChatWithPrefilledDraft(_ chatId: String, text: String, site: String = "") {
+        let key = ChatSummary.makeCompositeKey(site: site, chatId: chatId)
+        pendingComposerDraftByChat[key] = text
+        openChatFromPush(chatId, site: site)
     }
 
-    func stageOrderPosterForWhatsApp(chatId: String, data: Data, filename: String, mimeType: String = "image/jpeg", navigate: Bool = true) {
+    func stageOrderPosterForWhatsApp(chatId: String, site: String = "", data: Data, filename: String, mimeType: String = "image/jpeg", navigate: Bool = true) {
         let trimmed = chatId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !data.isEmpty else { return }
-        pendingPosterPhotoByChat[trimmed] = PendingPosterMedia(
+        let key = ChatSummary.makeCompositeKey(site: site, chatId: trimmed)
+        pendingPosterPhotoByChat[key] = PendingPosterMedia(
             data: data,
             filename: filename.isEmpty ? "VialCove_Order_Poster.jpg" : filename,
             mimeType: mimeType
         )
         if navigate {
-            openChatFromPush(trimmed)
+            openChatFromPush(trimmed, site: site)
         }
     }
 
@@ -1925,11 +2134,14 @@ final class AppState {
         return true
     }
 
-    func chatById(_ chatId: String) -> ChatSummary? {
-        directChats.first(where: { $0.chatId == chatId })
-            ?? archivedDirectChats.first(where: { $0.chatId == chatId })
-            ?? groupChats.first(where: { $0.chatId == chatId })
-            ?? mockStore.chat(by: chatId)
+    func chatById(_ key: String) -> ChatSummary? {
+        directChats.first(where: { $0.compositeKey == key })
+            ?? archivedDirectChats.first(where: { $0.compositeKey == key })
+            ?? groupChats.first(where: { $0.compositeKey == key })
+            ?? directChats.first(where: { $0.chatId == key })
+            ?? archivedDirectChats.first(where: { $0.chatId == key })
+            ?? groupChats.first(where: { $0.chatId == key })
+            ?? mockStore.chat(by: key)
     }
 
     func requestPushPermissionAndRegister() async {

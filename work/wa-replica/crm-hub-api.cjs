@@ -190,9 +190,10 @@ function createCrmHubApi({ dir, site, apnsPush = null, options = {} }) {
       if (!isSup && customerId && !service.canUserAccessCustomer(authUser, customerId)) continue;
       const effName = String(authUser.username || uname).trim().toLowerCase();
       const effSite = String(authUser.site || usite).trim().toLowerCase();
+      const userSites = new Set([effName, effSite, ...(Array.isArray(authUser.sites) ? authUser.sites : []), ...(Array.isArray(authUser.extraSites) ? authUser.extraSites : [])].map((x) => String(x || '').trim().toLowerCase()).filter(Boolean));
       const allowed =
         isSup ||
-        (targetSet.size > 0 && (targetSet.has(effName) || (effSite && targetSet.has(effSite))));
+        (targetSet.size > 0 && Array.from(userSites).some((k) => targetSet.has(k)));
       if (!allowed) continue;
 
       const sanitized = service.sanitizeWsPayloadForUser(authUser, payload);
@@ -278,7 +279,8 @@ function createCrmHubApi({ dir, site, apnsPush = null, options = {} }) {
             if (!isSup && customerId && !service.canUserAccessCustomer(authUser, customerId)) continue;
             const effName = String(authUser.username || uname).trim().toLowerCase();
             const effSite = String(authUser.site || usite).trim().toLowerCase();
-            const allowed = isSup || (targetSet.size > 0 && (targetSet.has(effName) || (effSite && targetSet.has(effSite))));
+            const userSites = new Set([effName, effSite, ...(Array.isArray(authUser.sites) ? authUser.sites : []), ...(Array.isArray(authUser.extraSites) ? authUser.extraSites : [])].map((x) => String(x || '').trim().toLowerCase()).filter(Boolean));
+            const allowed = isSup || (targetSet.size > 0 && Array.from(userSites).some((k) => targetSet.has(k)));
             if (!allowed) continue;
 
             const summary = getAgentTodaySalesSummaryFromDir({ dir, user: authUser });
@@ -293,6 +295,9 @@ function createCrmHubApi({ dir, site, apnsPush = null, options = {} }) {
               latestTierBadge: summary.latest.tierBadge,
               updatedAtEpoch: summary.updatedAtEpoch,
             };
+            const siteLabel = isSup
+              ? '全站汇总'
+              : (Array.isArray(authUser.sites) && authUser.sites.length > 1 ? (authUser.name || effSite || effName) : (effSite || effName));
             const activeUpdates = userTokens.filter(t => t.token_kind === 'activity_update' && Number(t.updated_at || 0) >= eightHoursAgoMs);
             if (activeUpdates.length > 0) {
               for (const rec of activeUpdates) {
@@ -305,7 +310,7 @@ function createCrmHubApi({ dir, site, apnsPush = null, options = {} }) {
                   tokenRecord: rec,
                   event: 'start',
                   dayKey: summary.dayKey,
-                  attributes: { siteLabel: isSup ? '全站汇总' : (effSite || effName), dayKey: summary.dayKey },
+                  attributes: { siteLabel, dayKey: summary.dayKey },
                   contentState,
                   alert: {
                     title: `今日成交 $${summary.todayRevenue}（${summary.todayOrderCount} 单）`,
@@ -554,7 +559,7 @@ function createCrmHubApi({ dir, site, apnsPush = null, options = {} }) {
         }
         return sendJson(res, 200, {
           ok: true,
-          user: { username: user.username, name: user.name, role: user.role, site: user.site },
+          user: { username: user.username, name: user.name, role: user.role, site: user.site, sites: user.sites || (user.site ? [user.site] : []), extraSites: user.extraSites || [] },
           boundStoreIds: service.getUserBoundStoreIds(user),
           stores: service.listStores(),
           ...(userBindings ? { userBindings } : {}),

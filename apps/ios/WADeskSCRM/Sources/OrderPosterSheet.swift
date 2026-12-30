@@ -620,6 +620,7 @@ struct OrderPosterSheet: View {
             return
         }
         let targetChatId = resolvedWhatsAppChatId
+        let targetSite = appState.chatById(targetChatId)?.site ?? ""
         guard !targetChatId.isEmpty else {
             appState.showToast("未找到该客户的 WhatsApp 会话，可先保存原图手动发送")
             return
@@ -629,6 +630,7 @@ struct OrderPosterSheet: View {
             try? await Task.sleep(for: .milliseconds(160))
             appState.stageOrderPosterForWhatsApp(
                 chatId: targetChatId,
+                site: targetSite,
                 data: data,
                 filename: filename,
                 mimeType: mime,

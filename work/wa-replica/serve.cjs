@@ -33,7 +33,7 @@ const egressProxyPort = Number(process.env.WA_SCRM_EGRESS_PROXY_PORT || 0);
 const isolateOpenwaSlots = process.env.WA_SCRM_OPENWA_ISOLATE_SLOTS === '0'
   ? false
   : (process.env.WA_SCRM_OPENWA_ISOLATE_SLOTS === '1' || Boolean(site && egressProxyPort > 0 && site.siteId !== 'master' && site.siteId !== 'default'));
-const apnsPush = site ? require('./apns-push.cjs').createApnsService({ dir: process.env.WA_SCRM_DATA_DIR }) : null;
+const apnsPush = site ? require('./apns-push.cjs').createApnsService({ dir: process.env.WA_SCRM_DATA_DIR, auth: site.auth }) : null;
 const waLink = site ? require('./openwa-link.cjs').create({ dir: process.env.WA_SCRM_DATA_DIR, siteId: site.siteId, site, apnsPush, isolateSlots: isolateOpenwaSlots }) : null;
 const mobileApi = site ? require('./mobile-api.cjs').createMobileApi({ dir: process.env.WA_SCRM_DATA_DIR, siteId: site.siteId, site, waLink, apnsPush }) : null;
 const egressRelay = site && egressProxyPort > 0 && site.siteId !== 'master' && site.siteId !== 'default'

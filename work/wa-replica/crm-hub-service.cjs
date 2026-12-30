@@ -1998,36 +1998,42 @@ function createCrmHubService(db, opts = {}) {
   function getUserAllowedSites(user) {
     if (!user) return [];
     const list = [];
-    if (user.site) list.push(String(user.site).trim().toLowerCase());
-    if (Array.isArray(user.grantedSites)) {
-      for (const s of user.grantedSites) {
-        const clean = String(s || '').trim().toLowerCase();
-        if (clean) list.push(clean);
-      }
-    }
-    return Array.from(new Set(list));
+    const push = (s) => {
+      const clean = String(s || '').trim().toLowerCase();
+      if (clean && !list.includes(clean)) list.push(clean);
+    };
+    if (user.site) push(user.site);
+    if (Array.isArray(user.sites)) for (const s of user.sites) push(s);
+    if (Array.isArray(user.extraSites)) for (const s of user.extraSites) push(s);
+    if (Array.isArray(user.grantedSites)) for (const s of user.grantedSites) push(s);
+    return list;
   }
 
   function getUserBoundStoreIds(user) {
     if (!user) return [];
     if (user.role === 'tech') return [];
     if (user.role === 'admin' || user.role === 'supervisor') return null; // full access
-    const explicit = db.prepare(`SELECT store_id FROM crm_user_store_bindings WHERE username = ?`).all(user.username).map((r) => r.store_id);
-    const allowedSites = getUserAllowedSites(user);
     const uname = String(user.username || '').trim().toLowerCase();
+    const explicitPrimary = db.prepare(`SELECT store_id FROM crm_user_store_bindings WHERE lower(username) = ?`).all(uname).map((r) => r.store_id);
+    const allowedSites = getUserAllowedSites(user);
+    const primaryLow = String(user.site || '').trim().toLowerCase();
+    const hasMultiOrInherited = allowedSites.some((s) => s !== primaryLow);
+    if (explicitPrimary.length > 0 && !hasMultiOrInherited) return explicitPrimary;
     const keys = Array.from(new Set([...allowedSites, uname].filter(Boolean)));
+    let explicitAll = explicitPrimary;
     let derived = [];
     if (keys.length > 0) {
       const kph = keys.map(() => '?').join(', ');
+      explicitAll = db.prepare(`
+        SELECT store_id FROM crm_user_store_bindings
+        WHERE lower(username) IN (${kph})
+      `).all(...keys).map((r) => r.store_id);
       derived = db.prepare(`
         SELECT store_id FROM crm_stores
         WHERE lower(assigned_site) IN (${kph}) OR lower(media_buyer) IN (${kph})
       `).all(...keys, ...keys).map((r) => r.store_id);
     }
-    // If agent holds inherited V3 workspaces, union explicit + inherited derived stores; otherwise keep explicit precedence
-    const hasInherited = Array.isArray(user.grantedSites) && user.grantedSites.some((s) => String(s || '').trim().toLowerCase() !== String(user.site || '').trim().toLowerCase());
-    if (explicit.length > 0 && !hasInherited) return explicit;
-    return Array.from(new Set([...explicit, ...derived]));
+    return Array.from(new Set([...explicitAll, ...derived]));
   }
 
   function setUserBoundStoreIds(username, storeIds) {
@@ -2357,7 +2363,7 @@ function createCrmHubService(db, opts = {}) {
   function isSameAgentActor(rawActor, user) {
     if (!rawActor || !user) return false;
     const low = String(rawActor).trim().toLowerCase();
-    const checks = [user.username, user.site, user.name, agentKeyOf(user)]
+    const checks = [user.username, user.site, ...getUserAllowedSites(user), user.name, agentKeyOf(user)]
       .map((x) => String(x || '').trim().toLowerCase())
       .filter(Boolean);
     return checks.includes(low);
@@ -5916,10 +5922,10 @@ function createCrmHubService(db, opts = {}) {
         firstMessageAt: w.first_message_at || null,
         initiatedBy: w.initiated_by || '',
         initiationChannel: w.initiation_channel || '',
-        canSendDirect: user.role === 'agent' ? w.site_id === user.site : false,
+        canSendDirect: user.role === 'agent' ? allowedSiteSet.has(String(w.site_id || '').trim().toLowerCase()) : false,
       })),
       waAvatarChat: (() => {
-        const tp = (user?.role === 'agent' && user?.site ? waTouchpoints.find((w) => w.site_id === user.site && w.wa_chat_id) : null) || waTouchpoints.find((w) => w.wa_chat_id);
+        const tp = (user?.role === 'agent' ? waTouchpoints.find((w) => allowedSiteSet.has(String(w.site_id || '').trim().toLowerCase()) && w.wa_chat_id) : null) || waTouchpoints.find((w) => w.wa_chat_id);
         const pd = String(phones[0] || '').replace(/\D+/g, '');
         const raw = tp?.wa_chat_id || (pd.length >= 7 ? `${pd}@c.us` : '');
         if (!raw) return '';
@@ -6446,8 +6452,11 @@ function createCrmHubService(db, opts = {}) {
         }
       }
     }
-    if (!cid && legacyId && user.site) {
-      cid = db.prepare(`SELECT customer_id FROM crm_customer_identities WHERE kind = 'legacy_cid' AND normalized_value = ?`).get(`${user.site}:${legacyId}`)?.customer_id || null;
+    if (!cid && legacyId) {
+      for (const s of getUserAllowedSites(user)) {
+        cid = db.prepare(`SELECT customer_id FROM crm_customer_identities WHERE kind = 'legacy_cid' AND normalized_value = ?`).get(`${s}:${legacyId}`)?.customer_id || null;
+        if (cid) break;
+      }
     }
     const normPhone = (!piiGuard.isMaskedPlaceholder(phone) && (!vm.isMasked || !phone)) ? normalizePhone(phone) : (!piiGuard.isMaskedPlaceholder(phone) ? normalizePhone(phone) : null);
     const normEmail = !piiGuard.isMaskedPlaceholder(email) ? normalizeEmail(email) : null;
@@ -6476,9 +6485,9 @@ function createCrmHubService(db, opts = {}) {
     if (!root) throw Object.assign(new Error('Customer not found'), { status: 404 });
 
     const { phones, emails } = collectClusterIdentities(memberIds, members);
-    const mySite = String(user.site || '').trim();
-    const myWaTp = mySite
-      ? db.prepare(`SELECT wa_chat_id, legacy_customer_id FROM crm_wa_touchpoints WHERE customer_id IN (${ph}) AND lower(site_id) = lower(?) AND wa_chat_id IS NOT NULL ORDER BY last_message_at DESC LIMIT 1`).get(...memberIds, mySite)
+    const allowedSites = getUserAllowedSites(user);
+    const myWaTp = allowedSites.length > 0
+      ? db.prepare(`SELECT site_id, wa_chat_id, legacy_customer_id FROM crm_wa_touchpoints WHERE customer_id IN (${ph}) AND lower(site_id) IN (${allowedSites.map(() => '?').join(', ')}) AND wa_chat_id IS NOT NULL ORDER BY last_message_at DESC LIMIT 1`).get(...memberIds, ...allowedSites)
       : null;
 
     const realPhone = phones[0] || '';
@@ -6503,6 +6512,7 @@ function createCrmHubService(db, opts = {}) {
     return {
       ok: true,
       customerId: rootId,
+      siteId: myWaTp?.site_id || user.site || '',
       legacyCustomerId: myWaTp?.legacy_customer_id || null,
       waChat: outChat,
       phone: outPhone,
@@ -7262,8 +7272,8 @@ function createCrmHubService(db, opts = {}) {
     const t = String(row.target_owner || '').trim().toLowerCase();
     if (!t) return false;
     const uname = String(user.username || '').trim().toLowerCase();
-    const usite = String(user.site || '').trim().toLowerCase();
-    if (t !== uname && !(usite && t === usite)) return false;
+    const allowedOwners = new Set([uname, ...getUserAllowedSites(user)].filter(Boolean));
+    if (!allowedOwners.has(t)) return false;
     const cid = String(row.customer_id || '').trim();
     if (cid && !canUserAccessCustomer(user, cid)) return false;
     return true;
@@ -7275,7 +7285,9 @@ function createCrmHubService(db, opts = {}) {
     const st = String(status || 'pending').trim().toLowerCase();
     const isSup = user.role === 'admin' || user.role === 'supervisor';
     const uname = String(user.username || '').trim().toLowerCase();
-    const usite = String(user.site || '').trim().toLowerCase();
+    const ownerKeys = Array.from(new Set([uname, ...getUserAllowedSites(user)].filter(Boolean)));
+    const ownerPh = ownerKeys.length ? ownerKeys.map(() => '?').join(', ') : '?';
+    const ownerParams = ownerKeys.length ? ownerKeys : [uname || '__none__'];
 
     const whereStatus = st === 'all' ? '1=1' : 'n.status = ?';
     const baseSql = `
@@ -7283,13 +7295,13 @@ function createCrmHubService(db, opts = {}) {
       FROM crm_notifications n
       LEFT JOIN crm_customers c ON c.id = n.customer_id
       WHERE ${whereStatus}
-      ${isSup ? '' : `AND n.target_owner != '' AND lower(n.target_owner) IN (?, ?)`}
+      ${isSup ? '' : `AND n.target_owner != '' AND lower(n.target_owner) IN (${ownerPh})`}
       ORDER BY CASE n.status WHEN 'pending' THEN 0 ELSE 1 END, n.updated_at DESC, n.created_at DESC
       LIMIT ?
     `;
     const params = [];
     if (st !== 'all') params.push(st);
-    if (!isSup) params.push(uname, usite || uname);
+    if (!isSup) params.push(...ownerParams);
     params.push(isSup ? lim : Math.max(lim * 10, 1000));
     const rawRows = db.prepare(baseSql).all(...params);
     const rows = isSup ? rawRows : rawRows.filter((r) => canUserSeeNotification(user, r)).slice(0, lim);
@@ -7301,8 +7313,8 @@ function createCrmHubService(db, opts = {}) {
       const pendingRows = db.prepare(`
         SELECT id, customer_id, target_owner FROM crm_notifications n
         WHERE n.status = 'pending'
-          AND n.target_owner != '' AND lower(n.target_owner) IN (?, ?)
-      `).all(uname, usite || uname);
+          AND n.target_owner != '' AND lower(n.target_owner) IN (${ownerPh})
+      `).all(...ownerParams);
       pendingCount = pendingRows.filter((r) => canUserSeeNotification(user, r)).length;
     }
 

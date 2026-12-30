@@ -171,25 +171,40 @@ function createPgDocBridge({
       ORDER BY g.is_primary DESC, g.created_at ASC
     `, [uname])).rows;
 
-    // Fallback: if agent user exists in SQLite auth.db before first sync, auto-bind their primary site workspace!
-    if (!rows.length && user.site) {
-      const ws = await resolveWorkspace(user.site, { autoCreate: true, displayName: user.name || user.site });
-      if (ws) {
-        return {
-          allowedWorkspaces: [ws.uid],
-          workspaces: [{ uid: ws.uid, slug: ws.slug, displayName: ws.displayName, isPrimary: true, inherited: false }],
-        };
+    // Ensure every auth.db bound site (primary + extraSites) is also in allowedWorkspaces (non-inherited, physically isolated!)
+    const authSites = [];
+    const pushAuthSite = s => {
+      const clean = String(s || '').trim().toLowerCase();
+      if (clean && clean !== 'master' && !authSites.includes(clean)) authSites.push(clean);
+    };
+    if (user.site) pushAuthSite(user.site);
+    if (Array.isArray(user.sites)) for (const s of user.sites) pushAuthSite(s);
+    if (Array.isArray(user.extraSites)) for (const s of user.extraSites) pushAuthSite(s);
+
+    const outWorkspaces = rows.map(r => ({
+      uid: r.workspace_uid,
+      slug: r.slug,
+      displayName: r.display_name,
+      isPrimary: Boolean(r.is_primary),
+      inherited: Boolean(r.inherited_via_token || r.grant_role === 'inherited'),
+    }));
+    const seenUids = new Set(outWorkspaces.map(w => w.uid));
+    for (const slug of authSites) {
+      const ws = await resolveWorkspace(slug, { autoCreate: slug === String(user.site || '').trim().toLowerCase(), displayName: user.name || slug });
+      if (ws && !seenUids.has(ws.uid)) {
+        seenUids.add(ws.uid);
+        outWorkspaces.push({
+          uid: ws.uid,
+          slug: ws.slug,
+          displayName: ws.displayName,
+          isPrimary: slug === String(user.site || '').trim().toLowerCase(),
+          inherited: false,
+        });
       }
     }
     return {
-      allowedWorkspaces: rows.map(r => r.workspace_uid),
-      workspaces: rows.map(r => ({
-        uid: r.workspace_uid,
-        slug: r.slug,
-        displayName: r.display_name,
-        isPrimary: Boolean(r.is_primary),
-        inherited: Boolean(r.inherited_via_token || r.grant_role === 'inherited'),
-      })),
+      allowedWorkspaces: outWorkspaces.map(w => w.uid),
+      workspaces: outWorkspaces,
     };
   }
 
@@ -234,7 +249,7 @@ function createPgDocBridge({
         const wantsCustomers = !fields || fields.includes('customers');
         const wantsMessages = !fields || fields.includes('messages');
         const inheritedList = user?.role === 'agent'
-          ? grants.workspaces.filter(w => w.uid !== targetWs.uid)
+          ? grants.workspaces.filter(w => w.uid !== targetWs.uid && w.inherited)
           : [];
         if (inheritedList.length > 0 && (wantsCustomers || wantsMessages)) {
           const baseCustomers = Array.isArray(doc.data.customers) ? [...doc.data.customers] : [];

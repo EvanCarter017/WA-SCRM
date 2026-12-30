@@ -60,9 +60,9 @@ struct ChatListView: View {
         let searchPool: [ChatSummary]
         if !isGroupTab && appState.directFilter == .all && !appState.archivedDirectChats.isEmpty {
             var merged = list
-            var seen = Set(list.map(\.chatId))
-            for item in appState.archivedDirectChats where !seen.contains(item.chatId) {
-                seen.insert(item.chatId)
+            var seen = Set(list.map(\.compositeKey))
+            for item in appState.archivedDirectChats where !seen.contains(item.compositeKey) {
+                seen.insert(item.compositeKey)
                 merged.append(item)
             }
             searchPool = merged
@@ -173,16 +173,16 @@ struct ChatListView: View {
                     ForEach(visibleChats) { chat in
                         Button {
                             if isSelecting && !isGroupTab {
-                                toggleSelect(chat.chatId)
+                                toggleSelect(chat.compositeKey)
                             } else {
                                 selectedChat = chat
                             }
                         } label: {
                             HStack(spacing: 10) {
                                 if isSelecting && !isGroupTab {
-                                    Image(systemName: selectedChatIds.contains(chat.chatId) ? "checkmark.circle.fill" : "circle")
+                                    Image(systemName: selectedChatIds.contains(chat.compositeKey) ? "checkmark.circle.fill" : "circle")
                                         .font(.title3)
-                                        .foregroundStyle(selectedChatIds.contains(chat.chatId) ? WADeskTheme.primaryBlue : .secondary)
+                                        .foregroundStyle(selectedChatIds.contains(chat.compositeKey) ? WADeskTheme.primaryBlue : .secondary)
                                 }
                                 ChatRowView(chat: chat)
                             }
@@ -191,7 +191,7 @@ struct ChatListView: View {
                         .listRowInsets(EdgeInsets(top: 9, leading: 14, bottom: 9, trailing: 14))
                         .swipeActions(edge: .leading, allowsFullSwipe: true) {
                             Button {
-                                appState.toggleUnread(chatId: chat.chatId)
+                                appState.toggleUnread(chatId: chat.compositeKey)
                             } label: {
                                 Label(chat.unread > 0 ? "标为已读" : "标为未读", systemImage: chat.unread > 0 ? "envelope.open" : "envelope.badge")
                             }
@@ -200,27 +200,27 @@ struct ChatListView: View {
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             if !isGroupTab {
                                 Button {
-                                    appState.toggleArchived(chatId: chat.chatId)
+                                    appState.toggleArchived(chatId: chat.compositeKey)
                                 } label: {
                                     Label(chat.archived ? "取消归档" : "归档", systemImage: "archivebox")
                                 }
                                 .tint(.gray)
 
                                 Button {
-                                    appState.toggleStar(chatId: chat.chatId)
+                                    appState.toggleStar(chatId: chat.compositeKey)
                                 } label: {
                                     Label(chat.star ? "取消关注" : "特别关注", systemImage: chat.star ? "heart.slash" : "heart.fill")
                                 }
                                 .tint(.pink)
                             }
                             Button {
-                                appState.toggleMute(chatId: chat.chatId)
+                                appState.toggleMute(chatId: chat.compositeKey)
                             } label: {
                                 Label(chat.muted ? "取消静音" : "静音", systemImage: chat.muted ? "bell" : "bell.slash")
                             }
                             .tint(.orange)
                             Button {
-                                appState.togglePin(chatId: chat.chatId)
+                                appState.togglePin(chatId: chat.compositeKey)
                             } label: {
                                 Label(chat.pinned ? "取消置顶" : "置顶", systemImage: chat.pinned ? "pin.slash" : "pin")
                             }
@@ -247,23 +247,60 @@ struct ChatListView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    if appState.waAccounts.count > 1 {
+                    if appState.waAccounts.count > 1 || appState.isMultiSiteSession {
                         Menu {
                             Button {
                                 appState.selectedAccountFilter = "all"
                                 appState.syncFromMockStore(search: searchText)
                             } label: {
-                                Label("全部号码", systemImage: appState.selectedAccountFilter == "all" ? "checkmark" : "phone.badge.checkmark")
+                                Label(
+                                    appState.isMultiSiteSession
+                                        ? "全部子站 · \(appState.waAccounts.count) 个号码"
+                                        : "全部号码",
+                                    systemImage: appState.selectedAccountFilter == "all" ? "checkmark" : "phone.badge.checkmark"
+                                )
                             }
-                            ForEach(appState.waAccounts) { acc in
-                                Button {
-                                    appState.selectedAccountFilter = acc.account
-                                    appState.syncFromMockStore(search: searchText)
-                                } label: {
-                                    Label(
-                                        "\(acc.displayLabel)\(acc.state == "online" ? "" : "（离线）")",
-                                        systemImage: appState.selectedAccountFilter == acc.account ? "checkmark" : "iphone"
-                                    )
+
+                            if appState.isMultiSiteSession {
+                                ForEach(appState.boundSites, id: \.self) { sid in
+                                    let siteAccs = appState.waAccounts.filter { $0.site == sid }
+                                    let siteUnread = appState.mockStore.allDirectUnfiltered()
+                                        .filter { !$0.archived && $0.site == sid }
+                                        .reduce(0) { $0 + max(0, $1.unread) }
+                                    Section(siteUnread > 0 ? "子站 \(sid)（\(siteUnread) 未读）" : "子站 \(sid)") {
+                                        Button {
+                                            appState.selectedAccountFilter = "site:\(sid)"
+                                            appState.syncFromMockStore(search: searchText)
+                                        } label: {
+                                            Label(
+                                                "整个 \(sid) 子站（\(siteAccs.count) 号）",
+                                                systemImage: appState.selectedAccountFilter == "site:\(sid)" ? "checkmark" : "square.stack.3d.up"
+                                            )
+                                        }
+                                        ForEach(siteAccs) { acc in
+                                            Button {
+                                                appState.selectedAccountFilter = acc.accountKey
+                                                appState.syncFromMockStore(search: searchText)
+                                            } label: {
+                                                Label(
+                                                    "\(acc.displayLabel)\(acc.state == "online" ? "" : "（离线）")",
+                                                    systemImage: appState.selectedAccountFilter == acc.accountKey ? "checkmark" : "iphone"
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                ForEach(appState.waAccounts) { acc in
+                                    Button {
+                                        appState.selectedAccountFilter = acc.accountKey
+                                        appState.syncFromMockStore(search: searchText)
+                                    } label: {
+                                        Label(
+                                            "\(acc.displayLabel)\(acc.state == "online" ? "" : "（离线）")",
+                                            systemImage: (appState.selectedAccountFilter == acc.accountKey || appState.selectedAccountFilter == acc.account) ? "checkmark" : "iphone"
+                                        )
+                                    }
                                 }
                             }
                         } label: {
@@ -277,7 +314,7 @@ struct ChatListView: View {
                                 Image(systemName: "chevron.down")
                                     .font(.caption2)
                             }
-                            .frame(maxWidth: 118)
+                            .frame(maxWidth: 132)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 4)
                             .background(Color(.secondarySystemBackground), in: Capsule())
@@ -376,15 +413,24 @@ struct ChatListView: View {
     private func consumePendingDeepLinkIfReady() {
         guard let targetId = appState.pendingDeepLinkChatId, !targetId.isEmpty else { return }
         let pool = isGroupTab ? appState.groupChats : (appState.directChats + appState.archivedDirectChats)
-        if let chat = pool.first(where: { $0.chatId == targetId }) {
+        if let chat = pool.first(where: { $0.compositeKey == targetId }) ?? pool.first(where: { $0.chatId == targetId }) {
             selectedChat = chat
             appState.pendingDeepLinkChatId = nil
         }
     }
 
     private var selectedAccountLabel: String {
-        if appState.selectedAccountFilter == "all" { return "全部号码" }
-        return appState.waAccounts.first(where: { $0.account == appState.selectedAccountFilter })?.displayLabel ?? "当前号码"
+        let f = appState.selectedAccountFilter
+        if f == "all" {
+            return appState.isMultiSiteSession ? "全站 (\(appState.boundSites.count))" : "全部号码"
+        }
+        if f.hasPrefix("site:") {
+            return "子站 \(f.dropFirst(5))"
+        }
+        if let acc = appState.waAccounts.first(where: { $0.accountKey == f || $0.account == f }) {
+            return acc.displayLabel
+        }
+        return "当前号码"
     }
 
     private func toggleSelect(_ id: String) {
@@ -552,7 +598,7 @@ struct ChatListView: View {
             Text("已选 \(selectedChatIds.count)")
                 .font(.caption.weight(.semibold).monospacedDigit())
             Button {
-                let allIds = Set(visibleChats.map(\.chatId))
+                let allIds = Set(visibleChats.map(\.compositeKey))
                 if selectedChatIds == allIds {
                     selectedChatIds.removeAll()
                 } else {
@@ -631,7 +677,7 @@ struct ChatRowView: View {
                 HStack(alignment: .center, spacing: 6) {
                     if chat.lastMessageSide == "out" {
                         let resolvedStatus = chat.lastMessageStatus.isEmpty
-                            ? (appState.mockStore.messages(for: chat.chatId).last?.status ?? "sent")
+                            ? (appState.mockStore.messages(for: chat.compositeKey).last?.status ?? "sent")
                             : chat.lastMessageStatus
                         if resolvedStatus != "revoked" {
                             WhatsAppReceiptTickView(status: resolvedStatus, compact: true)
@@ -659,31 +705,57 @@ struct ChatRowView: View {
                     }
                 }
 
-                // 1:1 PRODUCT.md #6: Customer card shows up to 3 tags (+N), NO follow-up status clutter.
-                if !chat.isGroup && (!chat.tags.isEmpty || !chat.groups.isEmpty) {
+                // Multi-site / multi-WA account badge + customer tags & custom group pills
+                let sourceBadgeText: String? = {
+                    guard appState.isMultiSiteSession || appState.waAccounts.count > 1 else { return nil }
+                    if let acc = appState.waAccounts.first(where: { $0.accountKey == chat.accountKey }) {
+                        let digits = acc.phone.filter(\.isNumber)
+                        let tail = digits.count >= 4 ? String(digits.suffix(4)) : ""
+                        if appState.isMultiSiteSession && !chat.site.isEmpty {
+                            return tail.isEmpty ? chat.site : "\(chat.site)·\(tail)"
+                        }
+                        return acc.displayLabel
+                    }
+                    return appState.isMultiSiteSession && !chat.site.isEmpty ? chat.site : nil
+                }()
+                if sourceBadgeText != nil || (!chat.isGroup && (!chat.tags.isEmpty || !chat.groups.isEmpty)) {
                     HStack(spacing: 4) {
-                        ForEach(chat.groups.prefix(1), id: \.self) { gid in
-                            if let grp = appState.mockStore.chatGroupDef(for: gid) {
-                                HStack(spacing: 3) {
-                                    Circle()
-                                        .fill(WADeskTheme.listColor(grp.color))
-                                        .frame(width: 5, height: 5)
-                                    Text(grp.name)
-                                }
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color(.tertiarySystemFill), in: Capsule())
+                        if let badge = sourceBadgeText {
+                            HStack(spacing: 2.5) {
+                                Image(systemName: "iphone")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                                Text(badge)
                             }
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(WADeskTheme.primaryBlue)
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 2)
+                            .background(WADeskTheme.primaryBlue.opacity(0.1), in: Capsule())
                         }
-                        ForEach(chat.tags.prefix(3), id: \.self) { tid in
-                            CustomerTagPillView(tagId: tid, compact: true)
-                        }
-                        if chat.tags.count > 3 {
-                            Text("+\(chat.tags.count - 3)")
-                                .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                                .foregroundStyle(.secondary)
+                        if !chat.isGroup {
+                            ForEach(chat.groups.prefix(1), id: \.self) { gid in
+                                if let grp = appState.mockStore.chatGroupDef(for: gid) {
+                                    HStack(spacing: 3) {
+                                        Circle()
+                                            .fill(WADeskTheme.listColor(grp.color))
+                                            .frame(width: 5, height: 5)
+                                        Text(grp.name)
+                                    }
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color(.tertiarySystemFill), in: Capsule())
+                                }
+                            }
+                            ForEach(chat.tags.prefix(3), id: \.self) { tid in
+                                CustomerTagPillView(tagId: tid, compact: true)
+                            }
+                            if chat.tags.count > 3 {
+                                Text("+\(chat.tags.count - 3)")
+                                    .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     }
                     .lineLimit(1)
@@ -735,16 +807,24 @@ struct ChatAvatarView: View {
 
     @State private var remoteImage: UIImage?
 
+    private var resolvedAvatarPath: String {
+        chat.resolvedAvatarPath
+    }
+
+    private var isRemoteAvatarPath: Bool {
+        !resolvedAvatarPath.isEmpty && (resolvedAvatarPath.hasPrefix("/api/") || resolvedAvatarPath.hasPrefix("/site/"))
+    }
+
     private var localImage: UIImage? {
         LocalMediaResolver.loadAvatarImage(relativePath: chat.avatarUrl)
     }
 
     private var avatarCacheKey: String {
-        "avatar_\(chat.avatarUrl)@160"
+        "avatar_\(resolvedAvatarPath)@160"
     }
 
     private var cachedMemoryAvatar: UIImage? {
-        guard !chat.avatarUrl.isEmpty, chat.avatarUrl.hasPrefix("/api/") else { return nil }
+        guard isRemoteAvatarPath else { return nil }
         return LocalMediaResolver.cachedImage(forKey: avatarCacheKey)
     }
 
@@ -771,10 +851,10 @@ struct ChatAvatarView: View {
                 }
             }
         }
-        .task(id: chat.avatarUrl) {
-            guard localImage == nil, cachedMemoryAvatar == nil, !chat.avatarUrl.isEmpty, chat.avatarUrl.hasPrefix("/api/") else { return }
+        .task(id: resolvedAvatarPath) {
+            guard localImage == nil, cachedMemoryAvatar == nil, isRemoteAvatarPath else { return }
             remoteImage = await appState.fetchRemoteImage(cacheKey: avatarCacheKey, maxPixelSize: 160) {
-                try await appState.api.fetchBinary(path: chat.avatarUrl)
+                try await appState.api.fetchBinary(path: resolvedAvatarPath, site: chat.site)
             }
         }
     }
@@ -969,7 +1049,7 @@ struct NewCustomerChatSheet: View {
                     if !appState.waAccounts.isEmpty {
                         Picker("归属接待号", selection: $selectedAccount) {
                             ForEach(appState.waAccounts) { acc in
-                                Text("\(acc.displayLabel)\(acc.state == "online" ? "" : "（离线）")").tag(acc.account)
+                                Text("\(acc.labelWithSite(showSite: appState.isMultiSiteSession))\(acc.state == "online" ? "" : "（离线）")").tag(acc.accountKey)
                             }
                         }
                     }
@@ -1010,7 +1090,9 @@ struct NewCustomerChatSheet: View {
                         let verifiedName = checkResult?.displayName ?? ""
                         let cleanName = nameInput.trimmingCharacters(in: .whitespacesAndNewlines)
                         let finalName = cleanName.isEmpty ? (verifiedName.isEmpty ? phone : verifiedName) : cleanName
-                        let acc = selectedAccount
+                        let pickedAcc = appState.waAccounts.first(where: { $0.accountKey == selectedAccount || $0.account == selectedAccount })
+                        let acc = pickedAcc?.account ?? selectedAccount
+                        let targetSite = pickedAcc?.site ?? appState.session?.site ?? ""
                         let lang = selectedLanguage
                         let country = selectedCountry
                         let src = selectedSource
@@ -1023,14 +1105,16 @@ struct NewCustomerChatSheet: View {
                             language: lang,
                             country: country,
                             source: src,
-                            demand: notes
+                            demand: notes,
+                            site: targetSite
                         )
                         appState.syncFromMockStore()
                         appState.runOnlineSync("新建客户档案") {
                             try await appState.api.createCustomer(
                                 phone: phone, name: finalName,
                                 account: acc, source: src, language: lang, country: country, notes: notes,
-                                waChat: verifiedJid
+                                waChat: verifiedJid,
+                                site: targetSite
                             )
                             await appState.refreshAllChats()
                         }
@@ -1042,7 +1126,7 @@ struct NewCustomerChatSheet: View {
             }
             .onAppear {
                 if selectedAccount.isEmpty {
-                    selectedAccount = appState.waAccounts.first(where: { $0.state == "online" })?.account ?? appState.waAccounts.first?.account ?? ""
+                    selectedAccount = appState.waAccounts.first(where: { $0.state == "online" })?.accountKey ?? appState.waAccounts.first?.accountKey ?? ""
                 }
             }
             .onChange(of: phoneInput) { _, _ in scheduleAutoCheck() }
@@ -1052,9 +1136,19 @@ struct NewCustomerChatSheet: View {
         }
     }
 
+    private func selectedAccountObject() -> WAAccountStatus? {
+        if !selectedAccount.isEmpty,
+           let hit = appState.waAccounts.first(where: { $0.accountKey == selectedAccount || $0.account == selectedAccount }) {
+            return hit
+        }
+        return appState.waAccounts.first(where: { $0.state == "online" }) ?? appState.waAccounts.first
+    }
+
     private func findLocalDuplicate(digits: String, waChatId: String? = nil) -> ChatSummary? {
         guard digits.count >= 7 else { return nil }
+        let targetSite = selectedAccountObject()?.site ?? ""
         return appState.mockStore.allDirectUnfiltered().first { c in
+            if !targetSite.isEmpty && !c.site.isEmpty && c.site != targetSite { return false }
             if let jid = waChatId, !jid.isEmpty, c.chatId == jid { return true }
             let cPhone = c.phone.filter(\.isNumber)
             let cJidDigits = c.chatId.split(separator: "@").first.map { String($0).filter(\.isNumber) } ?? ""
@@ -1081,19 +1175,18 @@ struct NewCustomerChatSheet: View {
             return
         }
 
-        let acc = selectedAccount.isEmpty
-            ? (appState.waAccounts.first(where: { $0.state == "online" })?.account ?? appState.waAccounts.first?.account ?? "")
-            : selectedAccount
-        guard !acc.isEmpty else {
+        guard let accObj = selectedAccountObject(), !accObj.account.isEmpty else {
             checkError = "暂无可用 WhatsApp 接待号"
             return
         }
-        if let accObj = appState.waAccounts.first(where: { $0.account == acc }), accObj.state != "online" {
-            checkError = "当前接待号「\(accObj.displayLabel)」离线，请切换在线接待号后再自动核验"
+        if accObj.state != "online" {
+            checkError = "当前接待号「\(accObj.labelWithSite(showSite: appState.isMultiSiteSession))」离线，请切换在线接待号后再自动核验"
             return
         }
 
-        let reqKey = "\(acc):\(digits)"
+        let acc = accObj.account
+        let targetSite = accObj.site
+        let reqKey = "\(accObj.accountKey):\(digits)"
         debounceTask = Task {
             if !immediate {
                 try? await Task.sleep(for: .milliseconds(480))
@@ -1105,7 +1198,7 @@ struct NewCustomerChatSheet: View {
                 if lastCheckedKey == reqKey { isChecking = false }
             }
             do {
-                let res = try await appState.api.checkNumber(account: acc, number: digits)
+                let res = try await appState.api.checkNumber(account: acc, number: digits, site: targetSite)
                 guard !Task.isCancelled, lastCheckedKey == reqKey else { return }
                 if res.registered, let dupByJid = findLocalDuplicate(digits: digits, waChatId: res.chatId) {
                     duplicateChat = dupByJid
@@ -1195,10 +1288,11 @@ struct TagFilterAndManageSheet: View {
                                 if !tag.shared {
                                     Button("删除", role: .destructive) {
                                         let tid = tag.id
+                                        let multi = appState.isMultiSiteSession
                                         appState.mockStore.deleteTag(id: tid)
                                         appState.syncFromMockStore()
                                         appState.runOnlineSync("删除标签", refreshWorkspace: true) {
-                                            try await appState.api.updateWorkspaceMeta(deleteTagId: tid)
+                                            try await appState.api.updateWorkspaceMeta(deleteTagId: tid, multiSiteSync: multi)
                                         }
                                     }
                                 }
@@ -1213,11 +1307,12 @@ struct TagFilterAndManageSheet: View {
                     Button("新建并立即筛选") {
                         let name = newName
                         let color = newColor
+                        let multi = appState.isMultiSiteSession
                         let created = appState.mockStore.createTag(name: name, color: color)
                         newName = ""
                         appState.syncFromMockStore()
                         appState.runOnlineSync("新建标签", refreshWorkspace: true) {
-                            try await appState.api.updateWorkspaceMeta(createTagId: created.id, createTagName: name, createTagColor: color)
+                            try await appState.api.updateWorkspaceMeta(createTagId: created.id, createTagName: name, createTagColor: color, multiSiteSync: multi)
                         }
                         onPickTag(created.id)
                     }
@@ -1278,12 +1373,13 @@ struct AssignCustomerTagsSheet: View {
                         Button("添加") {
                             let name = newTagName
                             let color = newTagColor
+                            let multi = appState.isMultiSiteSession
                             let created = appState.mockStore.createTag(name: name, color: color)
                             selectedIds.insert(created.id)
                             newTagName = ""
                             appState.syncFromMockStore()
                             appState.runOnlineSync("新建标签", refreshWorkspace: true) {
-                                try await appState.api.updateWorkspaceMeta(createTagId: created.id, createTagName: name, createTagColor: color)
+                                try await appState.api.updateWorkspaceMeta(createTagId: created.id, createTagName: name, createTagColor: color, multiSiteSync: multi)
                             }
                         }
                         .disabled(newTagName.trimmingCharacters(in: .whitespaces).isEmpty)
@@ -1299,11 +1395,17 @@ struct AssignCustomerTagsSheet: View {
                     Button("保存") {
                         let ids = chatIds
                         let tags = Array(selectedIds)
+                        let ensureTags = appState.ensureTagDefs(for: tags)
+                        let targets = ids.map { key -> (chatId: String, site: String) in
+                            if let c = appState.chatById(key) { return (c.chatId, c.site) }
+                            let parts = ChatSummary.splitCompositeKey(key)
+                            return (parts.chatId, parts.site)
+                        }
                         appState.mockStore.setCustomerTags(chatIds: ids, tagIds: tags)
                         appState.syncFromMockStore()
                         appState.runOnlineSync("设置客户标签") {
-                            for cid in ids {
-                                try await appState.api.patchCustomer(chatId: cid, tags: tags)
+                            for t in targets {
+                                try await appState.api.patchCustomer(chatId: t.chatId, tags: tags, ensureTags: ensureTags, site: t.site)
                             }
                             await appState.refreshAllChats()
                         }
@@ -1364,11 +1466,12 @@ struct AssignCustomerGroupsSheet: View {
                         .swipeActions {
                             Button("删除", role: .destructive) {
                                 let gid = grp.id
+                                let multi = appState.isMultiSiteSession
                                 appState.mockStore.deleteChatGroup(id: gid)
                                 selectedIds.remove(gid)
                                 appState.syncFromMockStore()
                                 appState.runOnlineSync("删除分组", refreshWorkspace: true) {
-                                    try await appState.api.updateWorkspaceMeta(deleteChatGroupId: gid)
+                                    try await appState.api.updateWorkspaceMeta(deleteChatGroupId: gid, multiSiteSync: multi)
                                 }
                             }
                         }
@@ -1381,12 +1484,13 @@ struct AssignCustomerGroupsSheet: View {
                         Button("创建") {
                             let name = newGroupName
                             let color = newGroupColor
+                            let multi = appState.isMultiSiteSession
                             let created = appState.mockStore.createChatGroup(name: name, color: color)
                             if !isManageOnly { selectedIds.insert(created.id) }
                             newGroupName = ""
                             appState.syncFromMockStore()
                             appState.runOnlineSync("新建分组", refreshWorkspace: true) {
-                                try await appState.api.updateWorkspaceMeta(createChatGroupId: created.id, createChatGroupName: name, createChatGroupColor: color)
+                                try await appState.api.updateWorkspaceMeta(createChatGroupId: created.id, createChatGroupName: name, createChatGroupColor: color, multiSiteSync: multi)
                             }
                         }
                         .disabled(newGroupName.trimmingCharacters(in: .whitespaces).isEmpty)
@@ -1403,11 +1507,17 @@ struct AssignCustomerGroupsSheet: View {
                         Button("保存") {
                             let ids = chatIds
                             let groups = Array(selectedIds)
+                            let ensureGroups = appState.ensureChatGroupDefs(for: groups)
+                            let targets = ids.map { key -> (chatId: String, site: String) in
+                                if let c = appState.chatById(key) { return (c.chatId, c.site) }
+                                let parts = ChatSummary.splitCompositeKey(key)
+                                return (parts.chatId, parts.site)
+                            }
                             appState.mockStore.setCustomerGroups(chatIds: ids, groupIds: groups)
                             appState.syncFromMockStore()
                             appState.runOnlineSync("设置客户分组") {
-                                for cid in ids {
-                                    try await appState.api.patchCustomer(chatId: cid, groups: groups)
+                                for t in targets {
+                                    try await appState.api.patchCustomer(chatId: t.chatId, groups: groups, ensureChatGroups: ensureGroups, site: t.site)
                                 }
                                 await appState.refreshAllChats()
                             }

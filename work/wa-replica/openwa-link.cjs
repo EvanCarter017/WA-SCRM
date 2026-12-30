@@ -47,6 +47,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
+const { userCanAccessSite } = require('./site-auth.cjs');
 const { parseEnv, transcribeAudio } = require('./ai-relay.cjs');
 const { syncWaActivity, resolveWaChatPushProfile } = require('./crm-hub-sync-bridge.cjs');
 const openwaProxy = require('./openwa-proxy.cjs');
@@ -781,7 +782,7 @@ function create({ dir, siteId, site, apnsPush = null, now = () => Date.now(), sy
     if (!user) throw problem('not-signed-in');
     if (user.mustChangePassword) throw problem('password-change-required');
     if (user.role === 'tech') throw problem('forbidden');
-    if (user.role === 'agent' && user.site !== siteId) throw problem('forbidden');
+    if (user.role === 'agent' && !userCanAccessSite(user, siteId)) throw problem('forbidden');
     return user;
   }
   function employee(req) {

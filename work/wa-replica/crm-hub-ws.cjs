@@ -174,11 +174,11 @@ function createCrmWsHub({ authenticateRequest, canUserAccessCustomer, sanitizePa
         const isSup = u.role === 'admin' || u.role === 'supervisor';
         if (!isSup && customerId && !canUserAccessCustomer(u, customerId)) continue;
         const uname = String(u.username || '').trim().toLowerCase();
-        const usite = String(u.site || '').trim().toLowerCase();
+        const ownerKeys = new Set([uname, u.site, ...(Array.isArray(u.sites) ? u.sites : []), ...(Array.isArray(u.extraSites) ? u.extraSites : [])].map((x) => String(x || '').trim().toLowerCase()).filter(Boolean));
         // Zero broadcast: unbound-store events (empty targetSet) go ONLY to supervisors/admins.
         const allowed =
           isSup ||
-          (targetSet.size > 0 && (targetSet.has(uname) || (usite && targetSet.has(usite))));
+          (targetSet.size > 0 && Array.from(ownerKeys).some((k) => targetSet.has(k)));
         if (allowed) {
           const out = typeof sanitizePayloadForUser === 'function' ? sanitizePayloadForUser(u, base) : base;
           if (sendText(c.socket, JSON.stringify(out))) sent += 1;

@@ -351,10 +351,12 @@ struct GroupInfoSheet: View {
                 Button("保存") {
                     let cleanName = newName.trimmingCharacters(in: .whitespacesAndNewlines)
                     let cid = chat.chatId
-                    appState.mockStore.updateChatProfile(chatId: cid, name: cleanName)
+                    let chatKey = chat.compositeKey
+                    let targetSite = chat.site
+                    appState.mockStore.updateChatProfile(chatId: chatKey, name: cleanName)
                     appState.syncFromMockStore()
                     appState.runOnlineSync("群聊备注名") {
-                        try await appState.api.patchCustomer(chatId: cid, name: cleanName)
+                        try await appState.api.patchCustomer(chatId: cid, name: cleanName, site: targetSite)
                     }
                 }
                 Button("取消", role: .cancel) {}
@@ -362,7 +364,7 @@ struct GroupInfoSheet: View {
             .task {
                 isLoading = true
                 defer { isLoading = false }
-                info = try? await appState.api.fetchGroupInfo(account: chat.account, chatId: chat.chatId)
+                info = try? await appState.api.fetchGroupInfo(account: chat.account, chatId: chat.chatId, site: chat.site)
             }
         }
     }

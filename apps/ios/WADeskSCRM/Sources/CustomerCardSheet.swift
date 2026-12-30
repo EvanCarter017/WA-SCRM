@@ -221,10 +221,12 @@ struct CustomerCardSheet: View {
                     guard !newName.isEmpty else { return }
                     if let chat = linkedChat {
                         let chatId = chat.chatId
-                        appState.mockStore.updateChatProfile(chatId: chatId, name: newName)
+                        let chatKey = chat.compositeKey
+                        let targetSite = chat.site
+                        appState.mockStore.updateChatProfile(chatId: chatKey, name: newName)
                         appState.syncFromMockStore()
                         appState.runOnlineSync("修改客户备注名") {
-                            try await appState.api.patchCustomer(chatId: chatId, name: newName)
+                            try await appState.api.patchCustomer(chatId: chatId, name: newName, site: targetSite)
                         }
                     }
                     if !effectiveCrmId.isEmpty {
@@ -248,12 +250,12 @@ struct CustomerCardSheet: View {
             }
             .sheet(isPresented: $showAssignTags) {
                 if let chat = linkedChat {
-                    AssignCustomerTagsSheet(chatIds: [chat.chatId])
+                    AssignCustomerTagsSheet(chatIds: [chat.compositeKey])
                 }
             }
             .sheet(isPresented: $showAssignGroups) {
                 if let chat = linkedChat {
-                    AssignCustomerGroupsSheet(chatIds: [chat.chatId], isManageOnly: false)
+                    AssignCustomerGroupsSheet(chatIds: [chat.compositeKey], isManageOnly: false)
                 }
             }
             .sheet(isPresented: $showScheduleFollowup) {
@@ -295,6 +297,7 @@ struct CustomerCardSheet: View {
                             try? await Task.sleep(for: .milliseconds(160))
                             appState.stageOrderPosterForWhatsApp(
                                 chatId: targetChatId,
+                                site: linkedChat?.site ?? "",
                                 data: data,
                                 filename: filename,
                                 mimeType: mimeType,
@@ -517,7 +520,7 @@ struct CustomerCardSheet: View {
                     if let chat = linkedChat {
                         Button {
                             dismiss()
-                            appState.openChatFromPush(chat.chatId)
+                            appState.openChatFromPush(chat.chatId, site: chat.site)
                         } label: {
                             Label("进入 WhatsApp 聊天", systemImage: "message.fill")
                                 .font(.caption.weight(.semibold))
@@ -948,25 +951,27 @@ struct CustomerCardSheet: View {
                 Section("会话操作") {
                     Toggle("免打扰通知", isOn: Binding(
                         get: { chat.muted },
-                        set: { _ in appState.toggleMute(chatId: chat.chatId) }
+                        set: { _ in appState.toggleMute(chatId: chat.compositeKey) }
                     ))
                     Toggle("特别关注", isOn: Binding(
                         get: { chat.star },
-                        set: { _ in appState.toggleStar(chatId: chat.chatId) }
+                        set: { _ in appState.toggleStar(chatId: chat.compositeKey) }
                     ))
                     Button {
-                        appState.toggleArchived(chatId: chat.chatId)
+                        appState.toggleArchived(chatId: chat.compositeKey)
                         appState.showToast(chat.archived ? "已归档聊天" : "已取消归档")
                     } label: {
                         Label(chat.archived ? "取消归档聊天" : "归档聊天", systemImage: "archivebox")
                     }
                     Button(role: .destructive) {
                         let chatId = chat.chatId
+                        let chatKey = chat.compositeKey
+                        let targetSite = chat.site
                         let nextBlocked = !chat.blocked
-                        appState.mockStore.toggleBlocked(chatId: chatId)
+                        appState.mockStore.toggleBlocked(chatId: chatKey)
                         appState.syncFromMockStore()
                         appState.runOnlineSync("拉黑状态") {
-                            try await appState.api.patchCustomer(chatId: chatId, blocked: nextBlocked)
+                            try await appState.api.patchCustomer(chatId: chatId, blocked: nextBlocked, site: targetSite)
                         }
                     } label: {
                         Label(chat.blocked ? "取消拉黑联系人" : "拉黑联系人", systemImage: "hand.raised")
@@ -1294,7 +1299,7 @@ struct CustomerCardSheet: View {
                             if let chat = linkedChat {
                                 Button {
                                     dismiss()
-                                    appState.openChatWithPrefilledDraft(chat.chatId, text: order.checkoutUrl)
+                                    appState.openChatWithPrefilledDraft(chat.chatId, text: order.checkoutUrl, site: chat.site)
                                 } label: {
                                     Label("带链接去聊", systemImage: "paperplane.fill")
                                         .font(.caption2.weight(.semibold))
@@ -1539,10 +1544,12 @@ struct CustomerCardSheet: View {
         let notes = notesDraft
         if let chat = linkedChat {
             let chatId = chat.chatId
-            appState.mockStore.updateChatProfile(chatId: chatId, notes: notes)
+            let chatKey = chat.compositeKey
+            let targetSite = chat.site
+            appState.mockStore.updateChatProfile(chatId: chatKey, notes: notes)
             appState.syncFromMockStore()
             appState.runOnlineSync("保存客户备注") {
-                try await appState.api.patchCustomer(chatId: chatId, notes: notes)
+                try await appState.api.patchCustomer(chatId: chatId, notes: notes, site: targetSite)
             }
         }
         if !effectiveCrmId.isEmpty {
@@ -1745,7 +1752,7 @@ struct CustomerCardSheet: View {
         let waId = msg.waId.isEmpty ? msg.id : msg.waId
         let mediaAcc = msg.effectiveMediaAccount
         let mediaChat = msg.effectiveMediaChatId
-        let diskKey = "wa_media_\(mediaAcc)_\(mediaChat)_\(waId)"
+        let diskKey = "\(msg.mediaDiskKeyPrefix)_\(mediaAcc)_\(mediaChat)_\(waId)"
         let name = msg.media?.filename.isEmpty == false ? msg.media!.filename : "document"
         let api = appState.api
         do {
@@ -1754,7 +1761,7 @@ struct CustomerCardSheet: View {
                 fallbackFileName: name,
                 fallbackMime: msg.media?.mime ?? ""
             ) {
-                try await api.fetchChatMediaWithMeta(account: mediaAcc, chatId: mediaChat, messageId: waId)
+                try await api.fetchChatMediaWithMeta(account: mediaAcc, chatId: mediaChat, messageId: waId, site: msg.site)
             }
             let exported = await MediaDiskCache.shared.exportShareableCopy(of: cached, displayName: name)
             quickLookPresentation = MediaFilePresentation(url: exported)
@@ -1804,7 +1811,7 @@ private struct CustomerMediaGridTile: View {
             let mediaAcc = message.effectiveMediaAccount
             let mediaChat = message.effectiveMediaChatId
             guard !mediaAcc.isEmpty, !mediaChat.isEmpty, !waId.isEmpty else { return }
-            let diskKey = "wa_media_\(mediaAcc)_\(mediaChat)_\(waId)"
+            let diskKey = "\(message.mediaDiskKeyPrefix)_\(mediaAcc)_\(mediaChat)_\(waId)"
             let memKey = isVideo ? "\(diskKey)_poster@720" : "\(diskKey)@720"
             if let hit = LocalMediaResolver.cachedImage(forKey: memKey) {
                 thumb = hit
@@ -1823,7 +1830,7 @@ private struct CustomerMediaGridTile: View {
                 fallbackFileName: message.media?.filename ?? "",
                 fallbackMime: message.media?.mime ?? ""
             ) {
-                try await api.fetchChatMediaWithMeta(account: mediaAcc, chatId: mediaChat, messageId: waId)
+                try await api.fetchChatMediaWithMeta(account: mediaAcc, chatId: mediaChat, messageId: waId, site: message.site)
             }
             if let cached {
                 let img = await Task.detached(priority: .utility) {
