@@ -994,6 +994,10 @@ assert(
     openwaLinkSource.includes('settingsForRow(') &&
     openwaLinkSource.includes('slot-occupied') &&
     openwaLinkSource.includes('slot-required') &&
+    openwaLinkSource.includes('duplicate-phone') &&
+    openwaLinkSource.includes('findDuplicatePhoneAccount(') &&
+    openwaLinkSource.includes('rejectDuplicatePhoneBinding(') &&
+    read(path.join(__dirname, 'health-audit.cjs')).includes('duplicate-account-phone') &&
     siteSources['site-api.cjs'].includes("'GET /api/auth/wa-slots'") &&
     siteSources['site-api.cjs'].includes("'POST /api/auth/wa-slots'") &&
     siteSources['site-api.cjs'].includes("'POST /api/auth/wa-slots/remove'") &&
@@ -1003,6 +1007,8 @@ assert(
     upgradeShSource.includes('agg[site]') &&
     appJs.includes('/api/auth/wa-slots') &&
     appJs.includes('openwaMigrateSlotAsk') &&
+    appJs.includes('openwaDuplicatePhoneMessage') &&
+    appJs.includes('openwaReconnectExisting') &&
     appJs.includes('migrate-slot') &&
     techBuiltJs.includes('/api/auth/wa-slots/quota') &&
     techBuiltJs.includes('proxyKey') &&

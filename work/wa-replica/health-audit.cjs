@@ -24,6 +24,20 @@ function discoverSites(dataDir) {
   return [...names].sort();
 }
 
+function countDuplicateAccountPhones(accounts) {
+  if (!Array.isArray(accounts) || accounts.length < 2) return 0;
+  const counts = new Map();
+  for (const a of accounts) {
+    if (!a || typeof a !== 'object') continue;
+    const d = String(a.number || a.phone || '').replace(/\D+/g, '');
+    if (d.length < 7) continue;
+    counts.set(d, (counts.get(d) || 0) + 1);
+  }
+  let dups = 0;
+  for (const n of counts.values()) if (n > 1) dups += 1;
+  return dups;
+}
+
 function auditSite(dataDir, siteId, now) {
   const siteFile = path.join(dataDir, `site-${siteId}.db`);
   const waFile = path.join(dataDir, `wa-${siteId}.db`);
@@ -35,6 +49,7 @@ function auditSite(dataDir, siteId, now) {
     waAccounts: 0,
     waSlots: 0,
     stuckSending: 0,
+    duplicateAccountPhones: 0,
     errors: [],
     warnings: [],
   };
@@ -59,6 +74,17 @@ function auditSite(dataDir, siteId, now) {
           } else if (report.waCursor >= EPOCH_CURSOR_FLOOR) {
             report.errors.push(`epoch-ms waCursor=${report.waCursor}`);
           }
+        }
+        const accDocRow = sdb.prepare('SELECT json FROM doc WHERE key = ?').get('accounts');
+        if (accDocRow && accDocRow.json) {
+          try {
+            const parsedAcc = JSON.parse(accDocRow.json);
+            const dupPhones = countDuplicateAccountPhones(parsedAcc);
+            if (dupPhones > 0) {
+              report.duplicateAccountPhones = dupPhones;
+              report.warnings.push(`duplicate-account-phone(x${dupPhones})`);
+            }
+          } catch {}
         }
         const msgRows = sdb.prepare("SELECT json FROM doc WHERE key LIKE 'messages/%'").all();
         for (const r of msgRows) {
@@ -353,6 +379,7 @@ async function auditPgShadow(env = process.env, { dataDir = null, siteReports = 
               waAccounts: 0,
               waSlots: 0,
               stuckSending: 0,
+              duplicateAccountPhones: 0,
               errors: [],
               warnings: [],
             };
@@ -391,6 +418,18 @@ async function auditPgShadow(env = process.env, { dataDir = null, siteReports = 
           if (!Number.isFinite(parsed) || parsed < 0) s.errors.push(`pg invalid waCursor=${String(curRow.rows[0].value_json)}`);
           else if (parsed >= EPOCH_CURSOR_FLOOR) s.errors.push(`pg epoch-ms waCursor=${parsed}`);
           else if (s.waMaxSeq !== null && parsed > s.waMaxSeq) s.errors.push(`pg waCursor(${parsed}) > waMaxSeq(${s.waMaxSeq})`);
+        }
+        const accDocRows = (await client.query(`SELECT value_json FROM v3_workspace_docs WHERE workspace_uid = $1 AND (key = 'accounts' OR key LIKE 'accounts/%')`, [wsUid])).rows;
+        const pgDocAccounts = [];
+        for (const ar of accDocRows) {
+          const v = ar.value_json;
+          if (Array.isArray(v)) pgDocAccounts.push(...v);
+          else if (v && typeof v === 'object') pgDocAccounts.push(v);
+        }
+        const dupPhones = countDuplicateAccountPhones(pgDocAccounts);
+        if (dupPhones > 0) {
+          s.duplicateAccountPhones = dupPhones;
+          s.warnings.push(`duplicate-account-phone(x${dupPhones})`);
         }
         const msgRows = (await client.query(`SELECT value_json FROM v3_workspace_docs WHERE workspace_uid = $1 AND (key = 'messages' OR key LIKE 'messages/%')`, [wsUid])).rows;
         let stuck = 0;

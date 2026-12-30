@@ -158,7 +158,7 @@ const RECEIPTS = ['sent', 'delivered', 'read', 'played', 'failed'];
 const RECEIPTS_BEFORE = ['delivered', 'read', 'played'];
 const STATUS = {
   'invalid-request': 400, 'send-refused': 400, 'not-signed-in': 401, 'bad-signature': 401, 'password-change-required': 403, 'forbidden': 403,
-  'read-only': 403, 'unknown-account': 404, 'outbox-not-found': 404, 'media-unavailable': 404, 'quoted-message-unavailable': 404, 'material-not-found': 404, 'sticker-not-found': 404, 'not-connected': 409, 'sticker-limit': 409, 'slot-occupied': 409, 'slot-required': 409, 'not-audio': 415, 'not-image': 415, 'no-speech': 422, 'rate-limited': 429, 'transcription-failed': 502, 'request-conflict': 409, 'outcome-unknown': 409, 'taken-over': 409,
+  'read-only': 403, 'unknown-account': 404, 'outbox-not-found': 404, 'media-unavailable': 404, 'quoted-message-unavailable': 404, 'material-not-found': 404, 'sticker-not-found': 404, 'not-connected': 409, 'sticker-limit': 409, 'slot-occupied': 409, 'slot-required': 409, 'duplicate-phone': 409, 'not-audio': 415, 'not-image': 415, 'no-speech': 422, 'rate-limited': 429, 'transcription-failed': 502, 'request-conflict': 409, 'outcome-unknown': 409, 'taken-over': 409,
   'too-long': 413, 'not-supported': 501, 'gateway-refused': 502, 'gateway-unreachable': 502, 'gateway-failed': 502, 'not-configured': 503, 'slot-not-ready': 503,
 };
 const problem = (code, extra = {}) => Object.assign(new Error(code), { code, ...extra });
@@ -797,6 +797,83 @@ function create({ dir, siteId, site, apnsPush = null, now = () => Date.now(), sy
   }
   const sessionName = account => `${siteId}-${account}`;
   const accountPhones = new Map();
+  const duplicateRejects = new Map();
+  const DUPLICATE_REJECT_TTL_MS = 5 * 60 * 1000;
+  function getDuplicateReject(account) {
+    const rec = duplicateRejects.get(account);
+    if (!rec) return null;
+    if (now() - rec.at > DUPLICATE_REJECT_TTL_MS) {
+      duplicateRejects.delete(account);
+      return null;
+    }
+    return rec;
+  }
+  async function findDuplicatePhoneAccount(accountId, rawPhone) {
+    const target = digits(rawPhone);
+    if (target.length < 7) return null;
+    try {
+      const snap = typeof site?.readDocInternal === 'function'
+        ? await site.readDocInternal(['accounts'])
+        : (typeof site?.data?.read === 'function' ? site.data.read() : null);
+      const docAccounts = Array.isArray(snap?.data?.accounts) ? snap.data.accounts : [];
+      for (const a of docAccounts) {
+        if (!a || !a.id || a.id === accountId) continue;
+        const d = digits(a.number || a.phone);
+        if (d.length >= 7 && d === target) {
+          return {
+            id: String(a.id),
+            name: String(a.name || ''),
+            number: String(a.number || '+' + d),
+            state: String(a.state || ''),
+            linked: Boolean(a.linked),
+          };
+        }
+      }
+    } catch {}
+    try {
+      const rows = await store.accounts();
+      for (const r of rows) {
+        if (!r?.id || r.id === accountId) continue;
+        const known = digits(accountPhones.get(r.id) || '');
+        if (known.length >= 7 && known === target) {
+          return {
+            id: String(r.id),
+            name: '',
+            number: '+' + known,
+            state: 'online',
+            linked: true,
+          };
+        }
+      }
+    } catch {}
+    return null;
+  }
+  async function rejectDuplicatePhoneBinding(row, config, rawPhone, dup) {
+    const ph = digits(rawPhone);
+    const payload = {
+      phone: ph,
+      existingAccountId: dup.id,
+      existingAccountName: dup.name || '',
+      existingNumber: dup.number || (ph ? '+' + ph : ''),
+      existingState: dup.state || '',
+    };
+    duplicateRejects.set(row.id, { ...payload, at: now() });
+    clearScanTimer(row.id);
+    accountPhones.delete(row.id);
+    if (config?.configured && row.session) {
+      await ask(config, 'POST', `/api/sessions/${row.session}/logout`).catch(() => {});
+      await ask(config, 'DELETE', `/api/sessions/${row.session}`).catch(() => {});
+    }
+    await store.removeAccount(row.id);
+    const deepTimer = deepTimers.get(row.id);
+    if (deepTimer) {
+      clearTimeout(deepTimer);
+      timers.delete(deepTimer);
+      deepTimers.delete(row.id);
+    }
+    console.warn(`wa link blocked duplicate-phone account=${row.id} existing=${dup.id} slot=${row.slot}`);
+    return payload;
+  }
   const view = (account, session, missing = 'missing') => {
     const ph = digits(session?.phone);
     if (ph) accountPhones.set(account, ph);
@@ -1317,6 +1394,13 @@ function create({ dir, siteId, site, apnsPush = null, now = () => Date.now(), sy
   // The number's state for the page; while it waits for the scan, with the QR code.
   async function linkView(config, row, session) {
     const state = view(row.id, session);
+    if (state.state === 'online' && state.phone) {
+      const dup = await findDuplicatePhoneAccount(row.id, state.phone);
+      if (dup) {
+        const payload = await rejectDuplicatePhoneBinding(row, config, state.phone, dup);
+        throw problem('duplicate-phone', { payload });
+      }
+    }
     if (state.state !== 'scan') return state;
     const qr = await ask(config, 'GET', `/api/sessions/${row.session}/qr`);
     return { ...state, qr: qr.status === 200 ? String(qr.body?.qrCode || '') : '' };
@@ -1355,6 +1439,24 @@ function create({ dir, siteId, site, apnsPush = null, now = () => Date.now(), sy
     const row = await store.accountOfSession(delivery.sessionId, slot);
     if (!row || !EVENTS.includes(delivery.event)) return { ok: true, stored: false };
     const data = delivery.data && typeof delivery.data === 'object' ? delivery.data : {};
+    // Baseline guard: block re-binding the same WhatsApp phone number onto a second slot within the same workspace.
+    if (delivery.event === 'session.authenticated' || (delivery.event === 'session.status' && data.status === 'ready')) {
+      let hookPhone = digits(data.phone || '');
+      if (!hookPhone && row.session) {
+        try {
+          const sess = await ask(config, 'GET', `/api/sessions/${row.session}`);
+          if (sess.status === 200) hookPhone = digits(sess.body?.phone || '');
+        } catch {}
+      }
+      if (hookPhone) {
+        const dup = await findDuplicatePhoneAccount(row.id, hookPhone);
+        if (dup) {
+          await rejectDuplicatePhoneBinding(row, config, hookPhone, dup);
+          return { ok: true, stored: false, rejected: 'duplicate-phone' };
+        }
+        accountPhones.set(row.id, hookPhone);
+      }
+    }
     // The bytes of a picture or a recording are not kept here; they are fetched from OpenWA when needed.
     if (data.media && typeof data.media === 'object') delete data.media.data;
     const at = Number.isNaN(Date.parse(delivery.timestamp)) ? new Date(now()).toISOString() : new Date(delivery.timestamp).toISOString();
@@ -1575,6 +1677,7 @@ function create({ dir, siteId, site, apnsPush = null, now = () => Date.now(), sy
       ensureAnyConfigured();
       const { account, fresh, slot: rawSlot } = await readJson(req);
       if (typeof account !== 'string' || !ACCOUNT.test(account)) throw problem('invalid-request');
+      duplicateRejects.delete(account);
       const preferredSlot = rawSlot !== undefined && rawSlot !== null && rawSlot !== '' ? openwaSlots.normalizeSlot(rawSlot) : '';
       if (rawSlot !== undefined && rawSlot !== null && rawSlot !== '' && !preferredSlot) throw problem('invalid-request');
       let { row, config } = await ensureAccount(account, preferredSlot);
@@ -1656,7 +1759,13 @@ function create({ dir, siteId, site, apnsPush = null, now = () => Date.now(), sy
     'GET /api/wa/link': async (req, url) => {
       employee(req);
       ensureAnyConfigured();
-      const row = await store.account(url.searchParams.get('account') || '');
+      const reqAcc = url.searchParams.get('account') || '';
+      const dupRej = getDuplicateReject(reqAcc);
+      if (dupRej) {
+        const { at: _at, ...payload } = dupRej;
+        throw problem('duplicate-phone', { payload });
+      }
+      const row = await store.account(reqAcc);
       if (!row) throw problem('unknown-account');
       const config = settingsForRow(row);
       const session = await ask(config, 'GET', `/api/sessions/${row.session}`);
@@ -2998,7 +3107,8 @@ function create({ dir, siteId, site, apnsPush = null, now = () => Date.now(), sy
         return sendJson(res, 500, { error: 'internal' });
       }
       if (error.code === 'gateway-unreachable' || error.code === 'gateway-refused' || error.code === 'gateway-failed') console.error(`wa request failed route=${req.method} ${pathname} error=${error.code}`);
-      return sendJson(res, STATUS[error.code], { error: error.code });
+      const errBody = error.payload && typeof error.payload === 'object' ? { ...error.payload, error: error.code } : { error: error.code };
+      return sendJson(res, STATUS[error.code], errBody);
     }
   }
 

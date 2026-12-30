@@ -598,3 +598,167 @@ test('createMultiSlotEgressRelay dynamically opens slot s2 port (basePort+1) and
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('duplicate-phone baseline hardening blocks cross-slot duplicate phone while preserving reconnect and health-audit flags duplicates', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-dup-phone-'));
+  const ow1 = createFakeOpenwa('dup-s1');
+  const ow2 = createFakeOpenwa('dup-s2');
+  const p1 = await listenServer(ow1.server);
+  const p2 = await listenServer(ow2.server);
+
+  const sec1 = 'a'.repeat(64);
+  const sec2 = 'b'.repeat(64);
+  const prevEnv = process.env.WA_SCRM_OPENWA_ENV;
+  delete process.env.WA_SCRM_OPENWA_ENV;
+
+  fs.writeFileSync(path.join(tmp, 'openwa-lijun.env'), `OPENWA_BASE_URL=http://127.0.0.1:${p1}\nOPENWA_API_KEY=op1\nOPENWA_HOOK_URL=http://127.0.0.1:9999/api/wa/hook\nOPENWA_HOOK_SECRET=${sec1}\n`);
+  fs.writeFileSync(path.join(tmp, 'openwa-lijun-s2.env'), `OPENWA_BASE_URL=http://127.0.0.1:${p2}\nOPENWA_API_KEY=op2\nOPENWA_HOOK_URL=http://127.0.0.1:9999/api/wa/hook/s2\nOPENWA_HOOK_SECRET=${sec2}\n`);
+
+  const site = siteApi.create({ dir: tmp, siteId: 'lijun' });
+  await site.auth.createUser({ username: 'lijun', name: 'Lijun', role: 'agent', site: 'lijun', password: 'Password123!', mustChange: false });
+  const link = openwaLink.create({ dir: tmp, siteId: 'lijun', site, sync: { every: 0, pause: 0, delay: 0 }, isolateSlots: true });
+
+  const srv = http.createServer(async (req, res) => {
+    const pathname = new URL(req.url, 'http://localhost').pathname;
+    if (pathname.startsWith('/api/wa/')) return link.handle(req, res, pathname);
+    return site.handle(req, res, pathname);
+  });
+  const port = await listenServer(srv);
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    const login = await reqJson(base, 'POST', '/api/auth/login', { body: { username: 'lijun', password: 'Password123!' } });
+    assert.equal(login.status, 200);
+    const cookie = (login.headers.getSetCookie?.() || [login.headers.get('set-cookie') || '']).map(c => c.split(';')[0]).join('; ');
+
+    // 1) Account a1 on slot 1 binds +14699452756 and is persisted in workspace doc, then disconnects (reconnect state)
+    const r1 = await reqJson(base, 'POST', '/api/wa/link', { cookie, body: { account: 'a1' } });
+    assert.equal(r1.status, 200);
+    const s1 = [...ow1.sessions.values()][0];
+    s1.status = 'ready';
+    s1.phone = '14699452756';
+    s1.pushName = 'Irene';
+    const g1 = await reqJson(base, 'GET', '/api/wa/link?account=a1', { cookie });
+    assert.equal(g1.status, 200);
+    assert.equal(g1.json.state, 'online');
+
+    const d0 = site.data.read();
+    site.data.write({
+      baseVersion: d0.version,
+      by: 'lijun',
+      set: {
+        accounts: [{ id: 'a1', name: 'Irene', number: '+14699452756', state: 'reconnect', linked: true }],
+      },
+    });
+    // Simulate slot 1 going disconnected (exactly the lijun incident!)
+    s1.status = 'disconnected';
+    s1.phone = '';
+
+    // 2) Agent mistakenly clicks "Add Account" -> a2 lands on slot s2, scans the SAME phone 14699452756
+    const r2 = await reqJson(base, 'POST', '/api/wa/link', { cookie, body: { account: 'a2' } });
+    assert.equal(r2.status, 200);
+    assert.equal(r2.json.state, 'scan');
+    const s2 = [...ow2.sessions.values()][0];
+    s2.status = 'ready';
+    s2.phone = '14699452756';
+    s2.pushName = 'Irene';
+
+    // 2a) Webhook session.authenticated fires first -> blocked, session deleted, slot s2 freed, 0 events stored!
+    const authHook = JSON.stringify({
+      event: 'session.authenticated',
+      sessionId: s2.id,
+      idempotencyKey: 'idem-dup-auth-1',
+      timestamp: new Date().toISOString(),
+      data: { phone: '14699452756', pushName: 'Irene' },
+    });
+    const hookRes = await fetch(base + '/api/wa/hook/s2', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-openwa-signature': signHmac(authHook, sec2) },
+      body: authHook,
+    });
+    assert.equal(hookRes.status, 200);
+    const hookJson = await hookRes.json();
+    assert.equal(hookJson.stored, false);
+    assert.equal(hookJson.rejected, 'duplicate-phone');
+    assert.equal(ow2.sessions.size, 0, 'duplicate session on slot s2 must be removed immediately');
+    assert.equal(link.store.account('a2') || null, null, 'duplicate account row must be removed to release slot s2');
+
+    // 2b) Browser's next GET /api/wa/link?account=a2 poll receives 409 duplicate-phone with existing account metadata!
+    const pollDup = await reqJson(base, 'GET', '/api/wa/link?account=a2', { cookie });
+    assert.equal(pollDup.status, 409);
+    assert.equal(pollDup.json.error, 'duplicate-phone');
+    assert.equal(pollDup.json.existingAccountId, 'a1');
+    assert.equal(pollDup.json.existingAccountName, 'Irene');
+    assert.equal(pollDup.json.existingNumber, '+14699452756');
+
+    // 3) Also test poll-first race (no webhook): a3 scans same phone -> GET /api/wa/link itself blocks with 409 and frees slot s2!
+    const r3 = await reqJson(base, 'POST', '/api/wa/link', { cookie, body: { account: 'a3' } });
+    assert.equal(r3.status, 200);
+    const s3 = [...ow2.sessions.values()][0];
+    s3.status = 'ready';
+    s3.phone = '14699452756';
+    const pollDup3 = await reqJson(base, 'GET', '/api/wa/link?account=a3', { cookie });
+    assert.equal(pollDup3.status, 409);
+    assert.equal(pollDup3.json.error, 'duplicate-phone');
+    assert.equal(pollDup3.json.existingAccountId, 'a1');
+    assert.equal(ow2.sessions.size, 0);
+    assert.equal(link.store.account('a3') || null, null);
+
+    // 4) Reconnecting original account a1 with +14699452756 MUST succeed (never self-blocks!)
+    s1.status = 'ready';
+    s1.phone = '14699452756';
+    const recon1 = await reqJson(base, 'GET', '/api/wa/link?account=a1', { cookie });
+    assert.equal(recon1.status, 200);
+    assert.equal(recon1.json.state, 'online');
+
+    // 5) Binding a genuinely DIFFERENT phone on slot s2 MUST succeed!
+    const r4 = await reqJson(base, 'POST', '/api/wa/link', { cookie, body: { account: 'a4' } });
+    assert.equal(r4.status, 200);
+    const s4 = [...ow2.sessions.values()][0];
+    s4.status = 'ready';
+    s4.phone = '15559998888';
+    const ok4 = await reqJson(base, 'GET', '/api/wa/link?account=a4', { cookie });
+    assert.equal(ok4.status, 200);
+    assert.equal(ok4.json.state, 'online');
+
+    // 6) health-audit catches duplicate phone numbers in workspace doc accounts and clears once deduplicated
+    const d1 = site.data.read();
+    site.data.write({
+      baseVersion: d1.version,
+      by: 'lijun',
+      set: {
+        accounts: [
+          { id: 'a1', name: 'Irene', number: '+14699452756', state: 'online', linked: true },
+          { id: 'a_dup', name: 'Irene', number: '+1 469-945-2756', state: 'reconnect', linked: true },
+        ],
+      },
+    });
+    const badAudit = healthAudit.auditDataDir(tmp);
+    assert.equal(badAudit.sites[0].duplicateAccountPhones, 1);
+    assert.ok(badAudit.warnings.some(w => w.includes('duplicate-account-phone(x1)')));
+
+    const d2 = site.data.read();
+    site.data.write({
+      baseVersion: d2.version,
+      by: 'lijun',
+      set: {
+        accounts: [
+          { id: 'a1', name: 'Irene', number: '+14699452756', state: 'online', linked: true },
+          { id: 'a4', name: 'Second', number: '+15559998888', state: 'online', linked: true },
+        ],
+      },
+    });
+    const cleanAudit = healthAudit.auditDataDir(tmp);
+    assert.equal(cleanAudit.sites[0].duplicateAccountPhones, 0);
+    assert.equal(cleanAudit.warnings.length, 0);
+  } finally {
+    if (prevEnv === undefined) delete process.env.WA_SCRM_OPENWA_ENV;
+    else process.env.WA_SCRM_OPENWA_ENV = prevEnv;
+    link.close();
+    site.close();
+    await closeServer(srv);
+    await closeServer(ow1.server);
+    await closeServer(ow2.server);
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

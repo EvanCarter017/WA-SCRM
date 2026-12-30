@@ -4081,7 +4081,14 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     if (!accountId) return;
     fetch('/api/wa/link/stop', { method: 'POST', keepalive, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ account: accountId }) }).catch(() => {});
   }
+  function openwaDuplicatePhoneMessage(info = {}) {
+    const label = info.existingAccountName || info.existingNumber || info.existingAccountId || '已有账号';
+    const num = info.existingNumber || (info.phone ? '+' + String(info.phone).replace(/^\+/, '') : '');
+    const tag = info.existingAccountName && num && !String(info.existingAccountName).includes(num) ? `「${label}（${num}）」` : `「${label}」`;
+    return `该手机号已存在于本工作区账号${tag}中，禁止在不同容器重复绑定同一号码。请直接点击原账号的「重新连接」扫码恢复。`;
+  }
   const openwaProblem = answer => answer.status === 0 ? '无法连接服务器，请检查网络后重试。'
+    : answer.body?.error === 'duplicate-phone' ? openwaDuplicatePhoneMessage(answer.body)
     : answer.body?.error === 'slot-quota-reached' ? `独立容器槽位已达配额上限（${answer.body?.usedSlots || openwaSlotsMeta.usedSlots}/${answer.body?.maxSlots || openwaSlotsMeta.maxSlots}），请联系主管扩容或先释放闲置容器。`
     : answer.body?.error === 'slot-occupied' ? '该独立容器槽位已绑定其他号码（一机一号隔离限制），请使用空闲槽位或新增独立容器。'
     : answer.body?.error === 'slot-required' ? '现有容器槽位均已绑定号码，需先创建新的独立 OpenWA 容器再绑定新号。'
@@ -5110,6 +5117,12 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
       : pair.mode === 'bind' ? '扫码绑定 WhatsApp Business' : '重新连接';
     const description = pair.label ? `<p>${esc(pair.label)}</p>` : '';
     const slotTag = pair.targetSlot ? `<p class="openwa-pair-slot-note">目标容器：<strong>独立容器 #${esc(pair.targetSlot === '1' ? '1' : String(pair.targetSlot).replace(/^s/i, ''))}</strong>（一机一号隔离）</p>` : '';
+    const droppedList = pair.mode === 'bind' && !account(pair.accountId)
+      ? myAccounts().filter(a => a.state === 'reconnect' || (a.linked && a.state !== 'online'))
+      : [];
+    const dupWarn = droppedList.length && pair.phase !== 'error'
+      ? `<div class="openwa-pair-dup-warn" role="note" style="margin:8px 0 4px;padding:8px 10px;border-radius:8px;background:#fff7ed;border:1px solid #fed7aa;color:#9a3412;font-size:12px;line-height:1.45;display:flex;gap:6px;align-items:flex-start;text-align:left">${icon('TriangleAlert')}<span>当前号池有已断开账号（${esc(droppedList.map(a => a.name || a.number).slice(0, 2).join('、'))}${droppedList.length > 2 ? ' 等' : ''}）。若是原号掉线，请勿新建账号，直接去原账号点击「重新连接」扫码。</span></div>`
+      : '';
     const status = pair.phase === 'scan' && pair.qr
       ? `<div class="openwa-qr" role="img" aria-label="WhatsApp 关联设备二维码"><img alt="" width="264" height="264" src="${esc(pair.qr)}"></div><div class="openwa-pair-state"><span class="state-dot warning"></span>等待扫码</div>`
       : pair.phase === 'error'
@@ -5117,12 +5130,18 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
         : pair.phase === 'provisioning'
           ? `<div class="openwa-pair-state" role="status" tabindex="-1">${icon('LoaderCircle')}<strong>${esc(pair.provisionMsg || '正在为新号码启动独立 OpenWA 容器，约需 15–30 秒…')}</strong></div>`
           : `<div class="openwa-pair-state" role="status" tabindex="-1">${icon('LoaderCircle')}<strong>${pair.phase === 'verifying' ? '已扫码，正在验证…' : pair.mode === 'bind' || pair.mode === 'migrate-slot' ? '正在准备二维码…' : '正在恢复连接…'}</strong></div>`;
+    const errAction = pair.phase !== 'error' ? ''
+      : pair.duplicateOf && openwaVisibleAccount(pair.duplicateOf)
+        ? fidButton('去重连原账号', 'openwaReconnectExisting', 'RefreshCw', 'blue', fidActionID(pair.duplicateOf))
+        : pair.duplicateOf
+          ? ''
+          : fidButton(pair.expired ? '刷新二维码' : '重试','openwaRetry','RefreshCw','blue');
     openwaDialogContent(title, `<div id="openwa-dialog-body" class="modal-body openwa-pair-body">
-      <div class="openwa-pair-copy"><strong>在手机上打开 WhatsApp Business</strong><p>选择「关联设备」→「关联新设备」，扫描二维码。</p>${description}${slotTag}</div>
+      <div class="openwa-pair-copy"><strong>在手机上打开 WhatsApp Business</strong><p>选择「关联设备」→「关联新设备」，扫描二维码。</p>${description}${slotTag}${dupWarn}</div>
       ${status}
       <p class="openwa-pair-hint">${pair.mode === 'migrate-slot' ? '迁移过程完整保留全部历史聊天记录、客户档案与标签，仅需当前号码重新扫码 1 次。' : '二维码会自动更换；扫码没有成功时，请等新的二维码出现后再扫。绑定后，这个号码的新消息会显示在在线聊天里。'}</p>
-    </div>`, fidButton('取消','close')+(pair.phase === 'error' ? fidButton(pair.expired ? '刷新二维码' : '重试','openwaRetry','RefreshCw','blue') : ''),
-      pair.phase === 'error' ? '[data-action="openwaRetry"]' : '.openwa-pair-state');
+    </div>`, fidButton('取消','close')+errAction,
+      pair.phase === 'error' ? (pair.duplicateOf ? '[data-action="openwaReconnectExisting"], [data-action="close"]' : '[data-action="openwaRetry"]') : '.openwa-pair-state');
   }
 
   // One answer of the server about the number that is being linked.
@@ -5240,7 +5259,13 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
       openwaLoadSlotsMeta({ renderAfter: false }).catch(() => {});
       openwaPairStep(pair, answer.body);
     } else {
-      Object.assign(pair, { phase: 'error', qr: '', error: openwaProblem(answer) });
+      Object.assign(pair, {
+        phase: 'error',
+        qr: '',
+        error: openwaProblem(answer),
+        duplicateOf: answer.body?.error === 'duplicate-phone' ? (answer.body.existingAccountId || 'dup') : '',
+      });
+      if (answer.body?.error === 'duplicate-phone') openwaLoadSlotsMeta({ renderAfter: true }).catch(() => {});
       openwaShowPairing();
     }
     if (openwaPairing === pair && pair.phase !== 'error') openwaNextPoll(pair);
@@ -5262,6 +5287,16 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
       if (answer.status === 200) {
         pair.pollErrors = 0;
         openwaPairStep(pair, answer.body);
+      } else if (answer.status === 409 && answer.body?.error === 'duplicate-phone') {
+        pair.pollErrors = 0;
+        Object.assign(pair, {
+          phase: 'error',
+          qr: '',
+          error: openwaProblem(answer),
+          duplicateOf: answer.body.existingAccountId || 'dup',
+        });
+        openwaLoadSlotsMeta({ renderAfter: true }).catch(() => {});
+        return openwaShowPairing();
       } else if (answer.status === 404) {
         pair.pollErrors = 0;
         openwaPairStep(pair, { state: 'missing' });
@@ -5311,6 +5346,27 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
   }
 
   function openwaFinish(pair, link) {
+    const linkDigits = fidPhoneDigits(link.phone || '');
+    const dupAcc = linkDigits.length >= 7
+      ? data.accounts.find(x => x && x.id !== pair.accountId && fidPhoneDigits(x.number || '') === linkDigits)
+      : null;
+    if (dupAcc) {
+      clearTimeout(pair.timer);
+      openwaCall('POST', 'unlink', { account: pair.accountId }).catch(() => {});
+      Object.assign(pair, {
+        phase: 'error',
+        qr: '',
+        duplicateOf: dupAcc.id,
+        error: openwaDuplicatePhoneMessage({
+          existingAccountId: dupAcc.id,
+          existingAccountName: dupAcc.name,
+          existingNumber: dupAcc.number,
+          phone: linkDigits,
+        }),
+      });
+      openwaLoadSlotsMeta({ renderAfter: true }).catch(() => {});
+      return openwaShowPairing();
+    }
     pair.done = true;
     clearTimeout(pair.timer);
     openwaPairing = null;
@@ -11468,6 +11524,11 @@ function lcParseDeepLinkPhone(rawPhone, { countryHint = '', hadRawPlus = false }
     openwaBindSlot: slot => {
       if (!slot) return;
       openwaBeginPairing('bind', null, { targetSlot: slot });
+    },
+    openwaReconnectExisting: id => {
+      if (!id) return;
+      close();
+      openwaReconnect(id);
     },
     openwaMigrateSlotAsk: id => {
       const a = openwaVisibleAccount(id);
