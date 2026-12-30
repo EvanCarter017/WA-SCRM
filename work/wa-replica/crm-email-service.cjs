@@ -141,6 +141,72 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
     }));
   }
 
+  const BUSINESS_MAILBOX_ADDRESS = 'business@dalhoben.com';
+  const BUSINESS_MAILBOX_STORE_ID = 's0010';
+  const BUSINESS_MAILBOX_STORE_DOMAIN = 'dalhoben.com';
+
+  function canAccessBusinessMailbox(user) {
+    if (!user || user.role === 'tech') return false;
+    if (isSupRole(user)) return true;
+    const bound = getUserBoundStoreIds(user);
+    return bound === null || (Array.isArray(bound) && bound.includes(BUSINESS_MAILBOX_STORE_ID));
+  }
+
+  function assertBusinessMailboxAccess(user) {
+    if (!canAccessBusinessMailbox(user)) {
+      throw Object.assign(new Error('无权访问该专属商务抄送箱'), { status: 403, code: 'FORBIDDEN' });
+    }
+  }
+
+  function formatBusinessEmailRow(r, { includeBodies = false } = {}) {
+    if (!r) return null;
+    const atts = safeJsonParse(r.attachments_json, []);
+    const base = {
+      id: r.id,
+      parentId: r.parent_id || '',
+      mailbox: r.mailbox || BUSINESS_MAILBOX_ADDRESS,
+      storeId: r.store_id || BUSINESS_MAILBOX_STORE_ID,
+      storeDomain: r.store_domain || BUSINESS_MAILBOX_STORE_DOMAIN,
+      fromEmail: r.from_email || '',
+      replyTo: r.reply_to || '',
+      fromName: r.from_name || '',
+      toEmail: r.to_email || BUSINESS_MAILBOX_ADDRESS,
+      headerTo: r.header_to || '',
+      headerCc: r.header_cc || '',
+      senderDomain: r.sender_domain || crmEmail.emailDomainOf(r.from_email) || '',
+      subject: r.subject || '(No Subject)',
+      snippet: r.snippet || '',
+      unread: Boolean(r.unread),
+      hasHtml: Boolean(r.html_body && String(r.html_body).trim()),
+      attachments: Array.isArray(atts) ? atts : [],
+      occurredAt: r.occurred_at,
+      createdAt: r.created_at,
+    };
+    if (includeBodies) {
+      base.textBody = r.text_body || '';
+      base.htmlBody = r.html_body || '';
+      base.rfcMessageId = r.rfc_message_id || '';
+      base.inReplyTo = r.in_reply_to || '';
+    }
+    return base;
+  }
+
+  function getScopedBusinessCounts() {
+    try {
+      const row = db.prepare(`
+        SELECT COUNT(*) AS total,
+               SUM(CASE WHEN unread = 1 OR EXISTS (
+                 SELECT 1 FROM crm_email_business_messages ch WHERE ch.parent_id = crm_email_business_messages.id AND ch.unread = 1
+               ) THEN 1 ELSE 0 END) AS unread
+        FROM crm_email_business_messages
+        WHERE mailbox = ? AND parent_id = ''
+      `).get(BUSINESS_MAILBOX_ADDRESS);
+      return { total: Number(row?.total || 0), unread: Number(row?.unread || 0) };
+    } catch {
+      return { total: 0, unread: 0 };
+    }
+  }
+
   function formatServiceEmailRow(r, { includeBodies = false } = {}) {
     if (!r) return null;
     const atts = safeJsonParse(r.attachments_json, []);
@@ -507,13 +573,21 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
     const crossDomainReply = Boolean(fromDomain && replyDomain && fromDomain !== replyDomain);
     // Avoid letting a spoofed cross-domain Reply-To hijack customer identity when rawFromEmail is present
     const fromEmail = crossDomainReply ? rawFromEmail : normalizeEmail(rawReplyTo || rawFromEmail);
-    const toEmail = normalizeEmail(payload.toEmail || payload.headerTo);
+    const rawEnvelopeTo = normalizeEmail(payload.toEmail || '');
+    const rawHeaderTo = normalizeEmail(payload.headerTo || '');
+    const rawHeaderCc = crmEmail.stripHeaderCtl(payload.headerCc || payload.cc || payload.headers?.cc || '', 600);
+    const headerCcList = crmEmail.extractEmailList(rawHeaderCc);
+    const toEmail = rawEnvelopeTo || rawHeaderTo;
     if (!rawFromEmail && !fromEmail) {
       throw Object.assign(new Error('缺少有效发件人邮箱 fromEmail'), { status: 400, code: 'INVALID_EMAIL' });
     }
     if (!toEmail) {
       throw Object.assign(new Error('缺少有效收件人邮箱 toEmail'), { status: 400, code: 'INVALID_EMAIL' });
     }
+
+    const isBusinessMailbox = rawEnvelopeTo === BUSINESS_MAILBOX_ADDRESS
+      || rawHeaderTo === BUSINESS_MAILBOX_ADDRESS
+      || headerCcList.includes(BUSINESS_MAILBOX_ADDRESS);
 
     const rfcMessageId = crmEmail.normalizeMessageId(payload.messageId || '');
     const inReplyTo = crmEmail.normalizeMessageId(payload.inReplyTo || '');
@@ -549,6 +623,149 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
     const isAutoUnsub = !isHardBounce && crmEmail.autoDetectUnsubscribeIntent({ subject, text: textBody });
 
     const stores = fetchStoresMeta();
+    // Dedicated read-only CC archive mailbox (business@dalhoben.com):
+    // Highest-priority isolation router BEFORE internal-sender skip, anti-spam/phishing shield, service mail rules, and crm_customers.
+    // Groups related CC emails & replies into conversation threads, emits silent WS badge refresh only (zero bell/desktop notifications).
+    if (isBusinessMailbox) {
+      const bizOutcome = withTransaction(db, () => {
+        const dupEvt = db.prepare(`SELECT event_id FROM crm_processed_events WHERE event_id = ?`).get(eventId);
+        if (dupEvt) return { ok: true, duplicate: true, businessRouted: true, mailbox: BUSINESS_MAILBOX_ADDRESS, eventId };
+        if (rfcMessageId) {
+          const dupBiz = db.prepare(`
+            SELECT id, parent_id FROM crm_email_business_messages
+            WHERE mailbox = ? AND LOWER(rfc_message_id) = LOWER(?)
+            LIMIT 1
+          `).get(BUSINESS_MAILBOX_ADDRESS, rfcMessageId);
+          if (dupBiz) {
+            db.prepare(`INSERT OR IGNORE INTO crm_processed_events(event_id, source, event_type, received_at) VALUES (?, 'email_worker', 'email.inbound.business', ?)`).run(eventId, nowIso);
+            return {
+              ok: true,
+              duplicate: true,
+              businessRouted: true,
+              businessMessageId: dupBiz.id,
+              parentId: dupBiz.parent_id || '',
+              mailbox: BUSINESS_MAILBOX_ADDRESS,
+              storeId: BUSINESS_MAILBOX_STORE_ID,
+              eventId,
+            };
+          }
+        }
+
+        // 1) Group by RFC 5322 In-Reply-To / References
+        let parentId = '';
+        if (refIds.length) {
+          const refLow = refIds.map((x) => x.toLowerCase());
+          const rph = refLow.map(() => '?').join(', ');
+          const hitParent = db.prepare(`
+            SELECT id, parent_id FROM crm_email_business_messages
+            WHERE mailbox = ? AND LOWER(rfc_message_id) IN (${rph})
+            ORDER BY occurred_at DESC LIMIT 1
+          `).get(BUSINESS_MAILBOX_ADDRESS, ...refLow);
+          if (hitParent) parentId = hitParent.parent_id || hitParent.id;
+        }
+
+        // 2) Fallback thread grouping by (normalized subject + overlapping external/matrix participant)
+        const incomingActors = new Set(
+          [rawFromEmail, fromEmail, rawReplyTo, rawHeaderTo, ...headerCcList]
+            .map((x) => normalizeEmail(x))
+            .filter((x) => x && x !== BUSINESS_MAILBOX_ADDRESS)
+        );
+        if (!parentId && subjectNorm && incomingActors.size > 0) {
+          const candidates = db.prepare(`
+            SELECT id, from_email, reply_to, header_to, header_cc
+            FROM crm_email_business_messages
+            WHERE mailbox = ? AND parent_id = '' AND subject_norm = ?
+            ORDER BY occurred_at DESC
+            LIMIT 25
+          `).all(BUSINESS_MAILBOX_ADDRESS, subjectNorm);
+          for (const cand of candidates) {
+            const candActors = [
+              cand.from_email,
+              cand.reply_to,
+              cand.header_to,
+              ...crmEmail.extractEmailList(cand.header_cc),
+            ].map((x) => normalizeEmail(x)).filter((x) => x && x !== BUSINESS_MAILBOX_ADDRESS);
+            if (candActors.some((a) => incomingActors.has(a))) {
+              parentId = cand.id;
+              break;
+            }
+          }
+        }
+
+        const bizMsgId = `ebiz_${crypto.randomBytes(12).toString('hex')}`;
+        const effFrom = rawFromEmail || fromEmail || '';
+        const senderDom = crmEmail.emailDomainOf(effFrom) || '';
+        db.prepare(`INSERT INTO crm_processed_events(event_id, source, event_type, received_at) VALUES (?, 'email_worker', 'email.inbound.business', ?)`).run(eventId, nowIso);
+        db.prepare(`
+          INSERT INTO crm_email_business_messages(
+            id, event_id, mailbox, store_id, store_domain, parent_id,
+            from_email, reply_to, from_name, to_email, header_to, header_cc, sender_domain,
+            subject, subject_norm, rfc_message_id, in_reply_to, references_json,
+            text_body, html_body, snippet, attachments_json, unread, occurred_at, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+        `).run(
+          bizMsgId,
+          eventId,
+          BUSINESS_MAILBOX_ADDRESS,
+          BUSINESS_MAILBOX_STORE_ID,
+          BUSINESS_MAILBOX_STORE_DOMAIN,
+          parentId,
+          effFrom,
+          rawReplyTo || '',
+          fromName || '',
+          BUSINESS_MAILBOX_ADDRESS,
+          rawHeaderTo || '',
+          rawHeaderCc || '',
+          senderDom,
+          subject,
+          subjectNorm,
+          rfcMessageId || '',
+          inReplyTo || '',
+          JSON.stringify(refIds),
+          textBody,
+          htmlBody,
+          snippet,
+          JSON.stringify(decodedAtts.map((a) => ({ filename: a.filename, contentType: a.contentType, sizeBytes: a.sizeBytes }))),
+          occurredAt,
+          nowIso
+        );
+        if (parentId) {
+          db.prepare(`UPDATE crm_email_business_messages SET unread = 1 WHERE id = ?`).run(parentId);
+        }
+        return {
+          ok: true,
+          duplicate: false,
+          businessRouted: true,
+          businessMessageId: bizMsgId,
+          parentId,
+          mailbox: BUSINESS_MAILBOX_ADDRESS,
+          storeId: BUSINESS_MAILBOX_STORE_ID,
+          storeDomain: BUSINESS_MAILBOX_STORE_DOMAIN,
+          subject,
+          eventId,
+        };
+      });
+
+      if (bizOutcome && !bizOutcome.duplicate) {
+        const targetOwners = typeof resolveStoreNotificationTargets === 'function'
+          ? resolveStoreNotificationTargets(BUSINESS_MAILBOX_STORE_ID, BUSINESS_MAILBOX_STORE_DOMAIN, '')
+          : [];
+        onNotify(
+          { targetOwners },
+          {
+            type: 'email:business_received',
+            id: bizOutcome.businessMessageId,
+            businessMessageId: bizOutcome.businessMessageId,
+            rootId: bizOutcome.parentId || bizOutcome.businessMessageId,
+            mailbox: BUSINESS_MAILBOX_ADDRESS,
+            storeId: BUSINESS_MAILBOX_STORE_ID,
+            subject: bizOutcome.subject,
+          }
+        );
+        console.log(`email inbound business_routed mailbox=${BUSINESS_MAILBOX_ADDRESS} parent=${bizOutcome.parentId || 'root'}`);
+      }
+      return bizOutcome;
+    }
     // Skip automated internal store/WooCommerce notifications (e.g. orders@vialcovepeptides.com -> orders@korgavex.com)
     if (!isHardBounce && crmEmail.isInternalSystemSender(rawFromEmail || fromEmail, stores)) {
       db.prepare(`INSERT OR IGNORE INTO crm_processed_events(event_id, source, event_type, received_at) VALUES (?, 'email_worker', 'email.inbound.ignored', ?)`).run(eventId, nowIso);
@@ -1156,6 +1373,8 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
     };
 
     const svcCounts = getScopedServiceCounts(Array.isArray(boundStores) ? boundStores : null);
+    const canBiz = canAccessBusinessMailbox(user);
+    const bizCounts = canBiz ? getScopedBusinessCounts() : { total: 0, unread: 0 };
     const counts = {
       all: 0,
       awaiting: 0,
@@ -1166,6 +1385,9 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
       blocked: 0,
       serviceTotal: svcCounts.total,
       serviceUnread: svcCounts.unread,
+      canAccessBusinessMailbox: canBiz,
+      businessTotal: bizCounts.total,
+      businessUnread: bizCounts.unread,
     };
     if (boundSet) {
       const bArr = Array.from(boundSet);
@@ -2233,6 +2455,152 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
     return { ok: true, id: cleanId, removed: ch > 0, rules: listActiveServiceMailRules() };
   }
 
+  function listBusinessEmails(user, { senderDomain = 'all', unreadOnly = false, q = '', limit = 80, offset = 0 } = {}) {
+    assertBusinessMailboxAccess(user);
+    const cleanDom = String(senderDomain || 'all').trim().toLowerCase();
+    const cleanQ = String(q || '').trim().toLowerCase();
+    const cap = Math.max(1, Math.min(200, Number(limit) || 80));
+    const skip = Math.max(0, Number(offset) || 0);
+
+    const rows = db.prepare(`
+      SELECT * FROM crm_email_business_messages
+      WHERE mailbox = ? AND parent_id = ''
+      ORDER BY occurred_at DESC, created_at DESC
+      LIMIT 500
+    `).all(BUSINESS_MAILBOX_ADDRESS);
+
+    const threadMetaMap = new Map();
+    if (rows.length) {
+      const rids = rows.map((r) => r.id);
+      const rph = rids.map(() => '?').join(', ');
+      const chRows = db.prepare(`
+        SELECT parent_id, from_email, from_name, header_to, sender_domain, snippet, unread, occurred_at
+        FROM crm_email_business_messages
+        WHERE parent_id IN (${rph})
+        ORDER BY occurred_at ASC, created_at ASC
+      `).all(...rids);
+      for (const ch of chRows) {
+        let meta = threadMetaMap.get(ch.parent_id);
+        if (!meta) {
+          meta = { replyCount: 0, anyUnread: false, lastOccurredAt: '', lastSnippet: '', lastFromEmail: '', lastFromName: '', extraHay: [], domains: new Set() };
+          threadMetaMap.set(ch.parent_id, meta);
+        }
+        meta.replyCount += 1;
+        if (ch.unread) meta.anyUnread = true;
+        if (ch.sender_domain) meta.domains.add(String(ch.sender_domain).toLowerCase());
+        meta.extraHay.push(`${ch.from_name || ''} ${ch.from_email || ''} ${ch.header_to || ''} ${ch.snippet || ''}`);
+        if (!meta.lastOccurredAt || ch.occurred_at >= meta.lastOccurredAt) {
+          meta.lastOccurredAt = ch.occurred_at;
+          meta.lastSnippet = ch.snippet || meta.lastSnippet;
+          meta.lastFromEmail = ch.from_email || meta.lastFromEmail;
+          meta.lastFromName = ch.from_name || meta.lastFromName;
+        }
+      }
+    }
+
+    const byDomMap = new Map();
+    const counts = { all: 0, unread: 0, byDomain: [] };
+    const matched = [];
+    for (const r of rows) {
+      const meta = threadMetaMap.get(r.id);
+      const isUnread = Boolean(r.unread || meta?.anyUnread);
+      const rootDom = String(r.sender_domain || crmEmail.emailDomainOf(r.from_email) || 'other').toLowerCase();
+      counts.all += 1;
+      if (isUnread) counts.unread += 1;
+      if (!byDomMap.has(rootDom)) byDomMap.set(rootDom, { domain: rootDom, total: 0, unread: 0 });
+      const domBucket = byDomMap.get(rootDom);
+      domBucket.total += 1;
+      if (isUnread) domBucket.unread += 1;
+
+      if (cleanDom && cleanDom !== 'all') {
+        const hasDom = rootDom === cleanDom || Boolean(meta?.domains?.has(cleanDom));
+        if (!hasDom) continue;
+      }
+      if (unreadOnly && !isUnread) continue;
+      if (cleanQ) {
+        const hay = `${r.from_name} ${r.from_email} ${r.header_to} ${r.header_cc} ${rootDom} ${r.subject} ${r.snippet} ${meta?.lastSnippet || ''} ${(meta?.extraHay || []).join(' ')}`.toLowerCase();
+        if (!hay.includes(cleanQ)) continue;
+      }
+      const formatted = formatBusinessEmailRow(r, { includeBodies: false });
+      formatted.unread = isUnread;
+      formatted.messageCount = 1 + (meta?.replyCount || 0);
+      formatted.lastOccurredAt = (meta?.lastOccurredAt && meta.lastOccurredAt > formatted.occurredAt) ? meta.lastOccurredAt : formatted.occurredAt;
+      if (meta?.lastSnippet) formatted.lastSnippet = meta.lastSnippet;
+      if (meta?.lastFromEmail) formatted.lastFromEmail = meta.lastFromEmail;
+      if (meta?.lastFromName) formatted.lastFromName = meta.lastFromName;
+      matched.push(formatted);
+    }
+    matched.sort((a, b) => String(b.lastOccurredAt || b.occurredAt || '').localeCompare(String(a.lastOccurredAt || a.occurredAt || '')));
+    counts.byDomain = Array.from(byDomMap.values()).sort((a, b) => b.total - a.total || a.domain.localeCompare(b.domain));
+    return {
+      mailbox: BUSINESS_MAILBOX_ADDRESS,
+      storeId: BUSINESS_MAILBOX_STORE_ID,
+      items: matched.slice(skip, skip + cap),
+      total: matched.length,
+      counts,
+    };
+  }
+
+  function getBusinessEmail(user, id, { markRead = true } = {}) {
+    assertBusinessMailboxAccess(user);
+    const cleanId = String(id || '').trim();
+    const hit = db.prepare(`SELECT * FROM crm_email_business_messages WHERE id = ? AND mailbox = ?`).get(cleanId, BUSINESS_MAILBOX_ADDRESS);
+    if (!hit) throw Object.assign(new Error('商务抄送邮件不存在'), { status: 404, code: 'NOT_FOUND' });
+    const rootId = hit.parent_id || hit.id;
+    const row = rootId === hit.id
+      ? hit
+      : (db.prepare(`SELECT * FROM crm_email_business_messages WHERE id = ?`).get(rootId) || hit);
+    let effective = row;
+    if (markRead) {
+      try {
+        db.prepare(`UPDATE crm_email_business_messages SET unread = 0 WHERE id = ? OR parent_id = ?`).run(row.id, row.id);
+        effective = { ...row, unread: 0 };
+      } catch {}
+    }
+    const childRows = db.prepare(`
+      SELECT * FROM crm_email_business_messages
+      WHERE parent_id = ?
+      ORDER BY occurred_at ASC, created_at ASC
+    `).all(row.id);
+    const rootFormatted = formatBusinessEmailRow(effective, { includeBodies: true });
+    const childFormatted = childRows.map((c) => formatBusinessEmailRow(markRead ? { ...c, unread: 0 } : c, { includeBodies: true }));
+    return {
+      mailbox: BUSINESS_MAILBOX_ADDRESS,
+      item: rootFormatted,
+      messages: [rootFormatted, ...childFormatted],
+    };
+  }
+
+  function markBusinessEmailRead(user, id, { unread = false } = {}) {
+    assertBusinessMailboxAccess(user);
+    const cleanId = String(id || '').trim();
+    const hit = db.prepare(`SELECT * FROM crm_email_business_messages WHERE id = ? AND mailbox = ?`).get(cleanId, BUSINESS_MAILBOX_ADDRESS);
+    if (!hit) throw Object.assign(new Error('商务抄送邮件不存在'), { status: 404, code: 'NOT_FOUND' });
+    const rootId = hit.parent_id || hit.id;
+    const nextVal = unread ? 1 : 0;
+    db.prepare(`UPDATE crm_email_business_messages SET unread = ? WHERE id = ?`).run(nextVal, rootId);
+    if (!nextVal) {
+      db.prepare(`UPDATE crm_email_business_messages SET unread = 0 WHERE parent_id = ?`).run(rootId);
+    }
+    return { ok: true, id: rootId, unread: Boolean(nextVal) };
+  }
+
+  function deleteBusinessEmail(user, id) {
+    if (!user || user.role === 'tech' || user.role === 'supervisor') {
+      throw Object.assign(new Error('当前角色无权删除商务抄送邮件'), { status: 403, code: 'FORBIDDEN' });
+    }
+    assertBusinessMailboxAccess(user);
+    const cleanId = String(id || '').trim();
+    const hit = db.prepare(`SELECT * FROM crm_email_business_messages WHERE id = ? AND mailbox = ?`).get(cleanId, BUSINESS_MAILBOX_ADDRESS);
+    if (!hit) throw Object.assign(new Error('商务抄送邮件不存在'), { status: 404, code: 'NOT_FOUND' });
+    const rootId = hit.parent_id || hit.id;
+    withTransaction(db, () => {
+      db.prepare(`DELETE FROM crm_email_business_messages WHERE parent_id = ?`).run(rootId);
+      db.prepare(`DELETE FROM crm_email_business_messages WHERE id = ?`).run(rootId);
+    });
+    return { ok: true, deleted: true, id: rootId };
+  }
+
   async function sendCustomerEmail(user, customerId, input = {}, { fetchImpl = defaultFetchImpl } = {}) {
     if (!user || user.role === 'tech') throw Object.assign(new Error('Forbidden'), { status: 403 });
 
@@ -2920,6 +3288,12 @@ function createCrmEmailService({ db, dataDir = '', helpers = {}, defaultFetchImp
     removeServiceMailRule,
     migrateExistingServiceEmails,
     runServiceMailAutoMigration,
+    BUSINESS_MAILBOX_ADDRESS,
+    canAccessBusinessMailbox,
+    listBusinessEmails,
+    getBusinessEmail,
+    markBusinessEmailRead,
+    deleteBusinessEmail,
     sendCustomerEmail,
     translateEmailMessage,
     translateEmailThreadSubject,

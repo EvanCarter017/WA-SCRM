@@ -265,6 +265,7 @@ export default {
       envelopeFrom: String(message.from || '').toLowerCase(),
       toEmail: String(message.to || toParsed.email || '').toLowerCase(),
       headerTo: toParsed.email || '',
+      headerCc: decodeRfc2047(h['cc'] || '').slice(0, 600),
       subject,
       messageId,
       inReplyTo,

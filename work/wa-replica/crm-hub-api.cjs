@@ -972,6 +972,33 @@ function createCrmHubApi({ dir, site, apnsPush = null, options = {} }) {
         return sendJson(res, 200, service.removeServiceMailRule(user, rid));
       }
 
+      if (method === 'GET' && pathname === '/api/crm/emails/business') {
+        const senderDomain = urlObj.searchParams.get('senderDomain') || 'all';
+        const unreadOnly = urlObj.searchParams.get('unreadOnly') === '1';
+        const q = urlObj.searchParams.get('q') || '';
+        const limit = Number(urlObj.searchParams.get('limit') || 80);
+        const offset = Number(urlObj.searchParams.get('offset') || 0);
+        return sendJson(res, 200, { ok: true, ...service.listBusinessEmails(user, { senderDomain, unreadOnly, q, limit, offset }) });
+      }
+
+      const emailBizReadMatch = pathname.match(/^\/api\/crm\/emails\/business\/([^/]+)\/read$/);
+      if (method === 'POST' && emailBizReadMatch) {
+        const bid = decodeURIComponent(emailBizReadMatch[1]);
+        const body = JSON.parse((await readRawBody(req)) || '{}');
+        return sendJson(res, 200, service.markBusinessEmailRead(user, bid, { unread: Boolean(body?.unread) }));
+      }
+
+      const emailBizItemMatch = pathname.match(/^\/api\/crm\/emails\/business\/([^/]+)$/);
+      if (method === 'GET' && emailBizItemMatch) {
+        const bid = decodeURIComponent(emailBizItemMatch[1]);
+        const markRead = urlObj.searchParams.get('markRead') !== '0';
+        return sendJson(res, 200, { ok: true, ...service.getBusinessEmail(user, bid, { markRead }) });
+      }
+      if (method === 'DELETE' && emailBizItemMatch) {
+        const bid = decodeURIComponent(emailBizItemMatch[1]);
+        return sendJson(res, 200, service.deleteBusinessEmail(user, bid));
+      }
+
       const emailThreadMatch = pathname.match(/^\/api\/crm\/emails\/threads\/([^/]+)$/);
       if (method === 'GET' && emailThreadMatch) {
         const tid = decodeURIComponent(emailThreadMatch[1]);

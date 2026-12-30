@@ -496,6 +496,41 @@ function openCrmDb(dbPath) {
     CREATE INDEX IF NOT EXISTS idx_crm_email_svc_msgs_svc ON crm_email_service_messages(service_key, occurred_at DESC);
     CREATE INDEX IF NOT EXISTS idx_crm_email_svc_msgs_rfc ON crm_email_service_messages(rfc_message_id);
 
+    -- Dedicated read-only CC archive mailbox (business@dalhoben.com) for email-marketing workbench matrix CCs.
+    -- Physically decoupled from crm_customers, crm_email_threads, crm_email_service_messages, crm_todos, and crm_notifications.
+    CREATE TABLE IF NOT EXISTS crm_email_business_messages (
+      id TEXT PRIMARY KEY,
+      event_id TEXT NOT NULL DEFAULT '',
+      mailbox TEXT NOT NULL DEFAULT 'business@dalhoben.com',
+      store_id TEXT NOT NULL DEFAULT 's0010',
+      store_domain TEXT NOT NULL DEFAULT 'dalhoben.com',
+      parent_id TEXT NOT NULL DEFAULT '',
+      from_email TEXT NOT NULL DEFAULT '',
+      reply_to TEXT NOT NULL DEFAULT '',
+      from_name TEXT NOT NULL DEFAULT '',
+      to_email TEXT NOT NULL DEFAULT '',
+      header_to TEXT NOT NULL DEFAULT '',
+      header_cc TEXT NOT NULL DEFAULT '',
+      sender_domain TEXT NOT NULL DEFAULT '',
+      subject TEXT NOT NULL DEFAULT '',
+      subject_norm TEXT NOT NULL DEFAULT '',
+      rfc_message_id TEXT NOT NULL DEFAULT '',
+      in_reply_to TEXT NOT NULL DEFAULT '',
+      references_json TEXT NOT NULL DEFAULT '[]',
+      text_body TEXT NOT NULL DEFAULT '',
+      html_body TEXT NOT NULL DEFAULT '',
+      snippet TEXT NOT NULL DEFAULT '',
+      attachments_json TEXT NOT NULL DEFAULT '[]',
+      unread INTEGER NOT NULL DEFAULT 1,
+      occurred_at TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_crm_email_biz_msgs_time ON crm_email_business_messages(occurred_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_crm_email_biz_msgs_parent ON crm_email_business_messages(parent_id, occurred_at ASC);
+    CREATE INDEX IF NOT EXISTS idx_crm_email_biz_msgs_mailbox ON crm_email_business_messages(mailbox, parent_id, occurred_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_crm_email_biz_msgs_rfc ON crm_email_business_messages(rfc_message_id);
+    CREATE INDEX IF NOT EXISTS idx_crm_email_biz_msgs_subj ON crm_email_business_messages(mailbox, subject_norm, occurred_at DESC);
+
     -- Broadcast Management (Templates, Transactional Task Packages, Queued Customer Items, WA 10/hr Quota Ledger, Attachments)
     CREATE TABLE IF NOT EXISTS crm_broadcast_templates (
       id TEXT PRIMARY KEY,

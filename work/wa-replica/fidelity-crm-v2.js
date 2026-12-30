@@ -180,8 +180,8 @@
     profileOrderFilter: 'all', // 'all' | 'active' | 'abandoned' | 'delivered'
     profileTimelineFilter: 'all', // 'all' | 'order' | 'tracking' | 'profile' | 'wa' | 'email'
     // Embedded 1-on-1 Email Workbench (Phase 3 / SCRM-007)
-    emailMode: 'customer', // 'customer' | 'service'
-    emailCounts: { all: 0, awaiting: 0, unread: 0, unreadMessages: 0, sent: 0, suppressed: 0, blocked: 0, serviceTotal: 0, serviceUnread: 0 },
+    emailMode: 'customer', // 'customer' | 'service' | 'business'
+    emailCounts: { all: 0, awaiting: 0, unread: 0, unreadMessages: 0, sent: 0, suppressed: 0, blocked: 0, serviceTotal: 0, serviceUnread: 0, canAccessBusinessMailbox: false, businessTotal: 0, businessUnread: 0 },
     emailThreads: [],
     emailThreadsLoading: false,
     emailFilter: 'all', // 'all' | 'awaiting' | 'unread' | 'sent' | 'suppressed'
@@ -208,6 +208,17 @@
     emailServiceIdentityOpen: false,
     emailServiceGlobalPolicy: null,
     emailServiceScrollPendingBottom: false,
+    emailBusinessCounts: { all: 0, unread: 0, byDomain: [] },
+    emailBusinessItems: [],
+    emailBusinessLoading: false,
+    emailBusinessDomainFilter: 'all',
+    emailBusinessUnreadOnly: false,
+    emailBusinessQuery: '',
+    emailBusinessSelectedId: '',
+    emailBusinessDetail: null,
+    emailBusinessMessages: [],
+    emailBusinessDetailLoading: false,
+    emailBusinessHtmlOpenIds: new Set(),
     emailAvailableChannels: [],
     emailGlobalPolicy: null,
     profileEmailData: null,
@@ -6449,6 +6460,119 @@
     }
   }
 
+  function canViewBusinessMailbox() {
+    if (state.user?.role === 'tech') return false;
+    return Boolean(
+      state.emailCounts?.canAccessBusinessMailbox
+      || isSupervisorOrAdmin()
+      || (Array.isArray(state.boundStoreIds) && state.boundStoreIds.includes('s0010'))
+    );
+  }
+
+  async function loadBusinessEmails({ silent = false } = {}) {
+    if (!state.ready || !canViewBusinessMailbox()) return;
+    if (!silent) {
+      state.emailBusinessLoading = true;
+      renderMainEmailInbox();
+    }
+    try {
+      const qs = new URLSearchParams();
+      if (state.emailBusinessDomainFilter && state.emailBusinessDomainFilter !== 'all') qs.set('senderDomain', state.emailBusinessDomainFilter);
+      if (state.emailBusinessUnreadOnly) qs.set('unreadOnly', '1');
+      if (state.emailBusinessQuery.trim()) qs.set('q', state.emailBusinessQuery.trim());
+      qs.set('limit', '100');
+      const res = await api(`/api/crm/emails/business?${qs.toString()}`);
+      if (res?.ok) {
+        state.emailBusinessItems = res.items || [];
+        state.emailBusinessCounts = res.counts || state.emailBusinessCounts;
+        state.emailCounts = {
+          ...state.emailCounts,
+          canAccessBusinessMailbox: true,
+          businessTotal: Number(res.counts?.all ?? state.emailCounts.businessTotal ?? 0),
+          businessUnread: Number(res.counts?.unread ?? state.emailCounts.businessUnread ?? 0),
+        };
+      }
+    } catch (err) {
+      if (!silent) showMsg(err?.message || '读取商务抄送箱失败');
+    } finally {
+      state.emailBusinessLoading = false;
+      renderMainEmailInbox();
+    }
+  }
+
+  async function loadBusinessEmailDetail(id, { markRead = true, silent = false } = {}) {
+    if (!id) {
+      state.emailBusinessSelectedId = '';
+      state.emailBusinessDetail = null;
+      state.emailBusinessMessages = [];
+      renderMainEmailInbox();
+      return;
+    }
+    state.emailBusinessSelectedId = id;
+    if (!silent) {
+      state.emailBusinessDetailLoading = true;
+      renderMainEmailInbox();
+    }
+    try {
+      const res = await api(`/api/crm/emails/business/${encodeURIComponent(id)}?markRead=${markRead ? '1' : '0'}`);
+      if (res?.ok && state.emailBusinessSelectedId === id) {
+        state.emailBusinessDetail = res.item || null;
+        state.emailBusinessMessages = Array.isArray(res.messages) ? res.messages : (res.item ? [res.item] : []);
+        if (markRead) {
+          const hit = state.emailBusinessItems.find((x) => x.id === id);
+          if (hit && hit.unread) {
+            hit.unread = false;
+            loadBusinessEmails({ silent: true });
+          }
+        }
+      }
+    } catch (err) {
+      if (!silent) showMsg(err?.message || '读取商务抄送详情失败');
+    } finally {
+      state.emailBusinessDetailLoading = false;
+      renderMainEmailInbox();
+    }
+  }
+
+  async function toggleBusinessEmailRead(id, unread) {
+    if (!id) return;
+    try {
+      const res = await api(`/api/crm/emails/business/${encodeURIComponent(id)}/read`, {
+        method: 'POST',
+        body: { unread: Boolean(unread) },
+      });
+      if (res?.ok) {
+        if (state.emailBusinessDetail?.id === id) state.emailBusinessDetail.unread = Boolean(res.unread);
+        const hit = state.emailBusinessItems.find((x) => x.id === id);
+        if (hit) hit.unread = Boolean(res.unread);
+        showMsg(res.unread ? '已标为未读' : '已标为已读');
+        loadBusinessEmails({ silent: true });
+      }
+    } catch (err) {
+      showMsg(err?.message || '更新已读状态失败');
+    }
+  }
+
+  async function deleteBusinessEmailItem(id) {
+    if (!id) return;
+    if (!confirm('确认永久删除该组商务抄送对话归档？删除后不可恢复。')) return;
+    try {
+      const res = await api(`/api/crm/emails/business/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      if (res?.ok) {
+        if (state.emailBusinessSelectedId === id) {
+          state.emailBusinessSelectedId = '';
+          state.emailBusinessDetail = null;
+          state.emailBusinessMessages = [];
+        }
+        state.emailBusinessHtmlOpenIds.delete(id);
+        showMsg('已删除商务抄送对话');
+        loadBusinessEmails({ silent: true });
+      }
+    } catch (err) {
+      showMsg(err?.message || '删除商务抄送邮件失败');
+    }
+  }
+
   function extractServiceOtpCode(subject = '', text = '') {
     const combined = `${subject || ''}\n${text || ''}`;
     if (!/(?:verify|verification|code|otp|passcode|login|sign[\s-]?in|confirm|验证码)/i.test(combined)) return '';
@@ -8779,11 +8903,24 @@
       ? (prevMsgEl.scrollHeight - prevMsgEl.clientHeight - prevMsgEl.scrollTop <= 80)
       : true;
     const readOnlySup = isSupervisorOrAdmin() && state.user?.role === 'supervisor';
-    const counts = state.emailCounts || { all: 0, awaiting: 0, unread: 0, sent: 0, suppressed: 0, blocked: 0, serviceTotal: 0, serviceUnread: 0 };
+    const counts = state.emailCounts || { all: 0, awaiting: 0, unread: 0, sent: 0, suppressed: 0, blocked: 0, serviceTotal: 0, serviceUnread: 0, canAccessBusinessMailbox: false, businessTotal: 0, businessUnread: 0 };
     const svcTotalBadge = Number(counts.serviceTotal ?? state.emailServiceCounts?.all ?? 0);
     const svcUnreadBadge = Number(counts.serviceUnread ?? state.emailServiceCounts?.unread ?? 0);
+    const canBiz = canViewBusinessMailbox();
+    const bizTotalBadge = Number(counts.businessTotal ?? state.emailBusinessCounts?.all ?? 0);
+    const bizUnreadBadge = Number(counts.businessUnread ?? state.emailBusinessCounts?.unread ?? 0);
+    if (!canBiz && state.emailMode === 'business') state.emailMode = 'customer';
     const chList = state.emailAvailableChannels || [];
     const activeCount = chList.filter((c) => c.enabled).length;
+
+    const switchEmailMode = (rawMode) => {
+      const nextMode = rawMode === 'service' ? 'service' : (rawMode === 'business' && canBiz ? 'business' : 'customer');
+      if (state.emailMode === nextMode) return;
+      state.emailMode = nextMode;
+      if (nextMode === 'service') loadServiceEmails();
+      else if (nextMode === 'business') loadBusinessEmails();
+      else loadEmailThreads();
+    };
 
     const modeSwitchHtml = `
       <div class="crm2-em-mode-switch" role="tablist" aria-label="邮件分区切换">
@@ -8793,8 +8930,225 @@
         <button type="button" role="tab" aria-selected="${state.emailMode === 'service' ? 'true' : 'false'}" class="crm2-em-mode-btn${state.emailMode === 'service' ? ' active' : ''}" data-em-mode="service" title="Outscraper / Apollo / MillionVerifier 等第三方工具邮件（不入客户池）">
           工具服务箱<b>${svcTotalBadge}</b>${svcUnreadBadge > 0 ? `<span class="crm2-em-mode-dot" title="${svcUnreadBadge} 封未读">${svcUnreadBadge}</span>` : ''}
         </button>
+        ${canBiz ? `<button type="button" role="tab" aria-selected="${state.emailMode === 'business' ? 'true' : 'false'}" class="crm2-em-mode-btn${state.emailMode === 'business' ? ' active' : ''}" data-em-mode="business" title="专属 business@dalhoben.com 邮箱矩阵抄送只读归档（不入客户池、无站内通知）">
+          商务抄送箱<b>${bizTotalBadge}</b>${bizUnreadBadge > 0 ? `<span class="crm2-em-mode-dot is-biz" title="${bizUnreadBadge} 组未读">${bizUnreadBadge}</span>` : ''}
+        </button>` : ''}
       </div>
     `;
+
+    if (state.emailMode === 'business' && canBiz) {
+      const bizItems = state.emailBusinessItems || [];
+      const bizCounts = state.emailBusinessCounts || { all: 0, unread: 0, byDomain: [] };
+      const curBiz = state.emailBusinessDetail && state.emailBusinessDetail.id === state.emailBusinessSelectedId
+        ? state.emailBusinessDetail
+        : null;
+      const bizMsgs = Array.isArray(state.emailBusinessMessages) && state.emailBusinessMessages.length
+        ? state.emailBusinessMessages
+        : (curBiz ? [curBiz] : []);
+      const topDomains = (bizCounts.byDomain || []).slice(0, 4);
+
+      const bizListHtml = state.emailBusinessLoading && !bizItems.length
+        ? '<div class="crm2-em-loading">正在加载商务抄送归档…</div>'
+        : bizItems.length
+          ? bizItems.map((m) => {
+              const dom = m.senderDomain || 'matrix';
+              const monoSeed = String(m.fromName || (m.fromEmail || '').split('@')[0] || dom.split('.')[0] || 'CC').replace(/[^A-Za-z0-9\u4e00-\u9fa5]/g, '');
+              const mono = (monoSeed || 'CC').slice(0, 2).toUpperCase();
+              const targetHint = m.headerTo && m.headerTo !== 'business@dalhoben.com' ? m.headerTo : '';
+              return `
+                <div role="button" tabindex="0" class="crm2-em-row${m.id === state.emailBusinessSelectedId ? ' active' : ''}${m.unread ? ' is-unread' : ''}" data-em-open-biz="${esc(m.id)}">
+                  <span class="crm2-em-svc-av is-biz-cc" aria-hidden="true">${esc(mono)}</span>
+                  <div class="crm2-em-row-body">
+                    <div class="crm2-em-row-top">
+                      <span class="crm2-em-row-name">${esc(m.fromName || m.fromEmail)}</span>
+                      <span class="crm2-em-row-time">${esc(fmtRelShort(m.lastOccurredAt || m.occurredAt))}</span>
+                    </div>
+                    <div class="crm2-em-row-subj">${esc(m.subject || '(无主题)')}</div>
+                    <div class="crm2-em-row-snip">${esc(m.lastSnippet || m.snippet || m.fromEmail)}</div>
+                    <div class="crm2-em-row-tags">
+                      <span class="crm2-em-biz-dom-pill">${esc(dom)}</span>
+                      ${targetHint ? `<span class="crm2-em-biz-to-tag" title="主收件人：${esc(targetHint)}">→ ${esc(targetHint)}</span>` : ''}
+                      ${m.unread ? '<span class="crm2-em-unread-pill">未读</span>' : ''}
+                      ${m.messageCount > 1 ? `<span class="crm2-muted" style="margin-left:auto;font-variant-numeric:tabular-nums">${m.messageCount} 封</span>` : ''}
+                    </div>
+                  </div>
+                </div>
+              `;
+            }).join('')
+          : `<div class="crm2-em-empty-list">
+              <p>暂无 business@dalhoben.com 抄送记录</p>
+              <small class="crm2-muted">在邮件营销工作台将邮箱矩阵的抄送地址设为 <code>business@dalhoben.com</code> 后，发出与往来抄送邮件会自动按对话串只读归档至此，绝不污染客户池。</small>
+            </div>`;
+
+      let bizDetailHtml = '';
+      if (state.emailBusinessDetailLoading) {
+        bizDetailHtml = '<div class="crm2-em-loading">正在加载对话归档…</div>';
+      } else if (curBiz) {
+        const renderBizMsgCard = (m, idx) => {
+          const mHtmlOpen = state.emailBusinessHtmlOpenIds.has(m.id);
+          const bodyHtml = (mHtmlOpen && m.htmlBody)
+            ? `<iframe class="crm2-em-html-frame crm2-em-svc-html-frame" sandbox="" referrerpolicy="no-referrer" title="商务抄送 HTML 原文" srcdoc="${esc(m.htmlBody)}"></iframe>`
+            : `<div class="crm2-em-text">${m.textBody ? renderFormattedEmailTextHtml(m.textBody) : '<span class="crm2-muted">(无纯文本正文，可切换右侧「HTML 视图」查看)</span>'}</div>`;
+          const atts = Array.isArray(m.attachments) ? m.attachments : [];
+          const attHtml = atts.length
+            ? `<div class="crm2-em-svc-att-row">${atts.map((a) => `<span class="crm2-em-svc-att-tag">📎 ${esc(a.filename || 'attachment')}${a.sizeBytes ? ` <small>${esc(emailFormatBytes(a.sizeBytes))}</small>` : ''}</span>`).join('')}</div>`
+            : '';
+          const isFollow = idx > 0;
+          const displayTo = m.headerTo || m.toEmail || 'business@dalhoben.com';
+          return `<article class="crm2-em-msg crm2-em-biz-card${isFollow ? ' is-follow' : ''}">
+            <div class="crm2-em-svc-msg-hd">
+              <span class="crm2-em-biz-seq-pill">${idx === 0 ? '首封抄送' : `往来 #${idx + 1}`}</span>
+              <strong>${esc(m.fromName || m.fromEmail)}</strong>
+              <code class="crm2-em-svc-addr">${esc(m.fromEmail || '—')}</code>
+              <span class="crm2-muted">→</span>
+              <code class="crm2-em-svc-addr">${esc(displayTo)}</code>
+              ${m.headerCc ? `<span class="crm2-em-biz-cc-chip" title="Cc: ${esc(m.headerCc)}">CC</span>` : ''}
+              <span class="crm2-em-biz-msg-meta">
+                <span class="crm2-muted">${esc(fmtTime(m.occurredAt))}</span>
+                ${m.hasHtml ? `<button type="button" class="crm2-btn crm2-btn-xs" data-em-biz-html="${esc(m.id)}">${mHtmlOpen ? '纯文本' : 'HTML 视图'}</button>` : ''}
+                ${m.textBody ? `<button type="button" class="crm2-btn crm2-btn-xs" data-crm2-copy="${esc(m.textBody)}" data-crm2-copy-msg="已复制邮件正文">复制正文</button>` : ''}
+              </span>
+            </div>
+            <div class="crm2-em-body-wrap">${bodyHtml}</div>
+            ${attHtml}
+          </article>`;
+        };
+
+        bizDetailHtml = `
+          <div class="crm2-em-detail-pane">
+            <div class="crm2-em-thread-head">
+              <div class="crm2-em-thread-head-main">
+                <div class="crm2-em-subj-line">
+                  <span class="crm2-em-biz-pill">business@dalhoben.com</span>
+                  <h3>${esc(curBiz.subject || '(无主题)')}</h3>
+                </div>
+                <div class="crm2-em-route-strip">
+                  <strong>${esc(curBiz.fromName || curBiz.fromEmail)}</strong>
+                  <code>${esc(curBiz.fromEmail)}</code>
+                  ${curBiz.headerTo && curBiz.headerTo !== 'business@dalhoben.com' ? `<span class="crm2-muted">→</span><code>${esc(curBiz.headerTo)}</code>` : ''}
+                  <span class="crm2-em-biz-dom-pill">抄送至 business@dalhoben.com</span>
+                  <span class="crm2-em-biz-cnt-pill">共 ${bizMsgs.length} 封</span>
+                </div>
+              </div>
+              <div class="crm2-btn-row crm2-em-thread-head-acts">
+                <button type="button" class="crm2-btn crm2-btn-xs" data-em-biz-read="${esc(curBiz.id)}" data-em-biz-unread="${curBiz.unread ? '0' : '1'}">${curBiz.unread ? '标为已读' : '标为未读'}</button>
+                ${readOnlySup ? '' : `<button type="button" class="crm2-btn crm2-btn-xs crm2-btn-danger-soft" data-em-biz-del="${esc(curBiz.id)}">删除对话</button>`}
+              </div>
+            </div>
+            <div class="crm2-em-scroll crm2-em-biz-scroll" data-em-biz-scroll-id="${esc(curBiz.id)}">
+              <div class="crm2-em-msgs">${bizMsgs.map(renderBizMsgCard).join('')}</div>
+            </div>
+            <div class="crm2-em-reply-dock">
+              <div class="crm2-em-biz-readonly-foot" data-em-biz-readonly>
+                只读抄送归档（<code>business@dalhoben.com</code>）：专用于接收邮件营销工作台邮箱矩阵抄送，按对话串归档，不支持回复、静默无站内通知、彻底隔离客户池。
+              </div>
+            </div>
+          </div>
+        `;
+      } else {
+        bizDetailHtml = `
+          <div class="crm2-em-placeholder">
+            <div class="crm2-em-ph-icon" aria-hidden="true">📨</div>
+            <h4>商务抄送箱 · business@dalhoben.com</h4>
+            <p class="crm2-muted">专用于接收邮件营销工作台来自邮箱矩阵的抄送邮件，自动按对话串归档，只读查看、静默无铃铛、彻底隔离客户池。</p>
+            <button type="button" class="crm2-btn crm2-btn-sm" data-crm2-copy="business@dalhoben.com" data-crm2-copy-msg="已复制抄送地址：business@dalhoben.com">复制抄送邮箱 business@dalhoben.com</button>
+          </div>
+        `;
+      }
+
+      host.innerHTML = `
+        <header class="crm2-em-topbar">
+          <div class="crm2-em-title-wrap">
+            <h2>邮件管理</h2>
+            ${modeSwitchHtml}
+            <span class="crm2-muted">专属抄送归档 · <code>business@dalhoben.com</code></span>
+          </div>
+          <div class="crm2-btn-row">
+            <button type="button" class="crm2-btn crm2-btn-sm" data-crm2-copy="business@dalhoben.com" data-crm2-copy-msg="已复制抄送地址：business@dalhoben.com">复制 business@dalhoben.com</button>
+            <button type="button" class="crm2-btn crm2-btn-sm" data-em-biz-refresh>刷新</button>
+          </div>
+        </header>
+        <div class="crm2-em-shell" data-crm2-business-inbox>
+          <aside class="crm2-em-sidebar" aria-label="商务抄送对话列表">
+            <div class="crm2-em-sidebar-hd">
+              <div class="crm2-em-sidebar-search">
+                <input type="search" class="crm2-input" data-em-biz-search value="${esc(state.emailBusinessQuery)}" placeholder="搜索发件人、收件人或主题">
+                <select class="crm2-select" data-em-biz-dom-sel aria-label="按发件域名筛选">
+                  <option value="all">全部发件域</option>
+                  ${(bizCounts.byDomain || []).map((d) => `<option value="${esc(d.domain)}"${state.emailBusinessDomainFilter === d.domain ? ' selected' : ''}>${esc(d.domain)} (${d.total})</option>`).join('')}
+                </select>
+              </div>
+              <div class="crm2-em-filter-tabs">
+                <button type="button" class="crm2-em-ftab${state.emailBusinessDomainFilter === 'all' && !state.emailBusinessUnreadOnly ? ' active' : ''}" data-em-biz-dom="all">全部<b>${bizCounts.all || 0}</b></button>
+                <button type="button" class="crm2-em-ftab${state.emailBusinessUnreadOnly ? ' active' : ''}" data-em-biz-unread-only>仅未读<b>${bizCounts.unread || 0}</b></button>
+                ${topDomains.map((d) => `<button type="button" class="crm2-em-ftab${state.emailBusinessDomainFilter === d.domain ? ' active' : ''}" data-em-biz-dom="${esc(d.domain)}">${esc(d.domain)}<b>${d.total}</b></button>`).join('')}
+              </div>
+            </div>
+            <div class="crm2-em-list">${bizListHtml}</div>
+          </aside>
+          <section class="crm2-em-main">${bizDetailHtml}</section>
+        </div>
+      `;
+
+      host.querySelectorAll('[data-em-mode]').forEach((b) => {
+        b.addEventListener('click', () => switchEmailMode(b.dataset.emMode));
+      });
+      host.querySelector('[data-em-biz-refresh]')?.addEventListener('click', () => {
+        loadBusinessEmails();
+        if (state.emailBusinessSelectedId) loadBusinessEmailDetail(state.emailBusinessSelectedId, { markRead: false, silent: true });
+      });
+      host.querySelectorAll('[data-em-biz-dom]').forEach((b) => {
+        b.addEventListener('click', () => {
+          const dom = b.dataset.emBizDom || 'all';
+          state.emailBusinessDomainFilter = dom;
+          if (dom === 'all') state.emailBusinessUnreadOnly = false;
+          loadBusinessEmails();
+        });
+      });
+      host.querySelector('[data-em-biz-unread-only]')?.addEventListener('click', () => {
+        state.emailBusinessUnreadOnly = !state.emailBusinessUnreadOnly;
+        loadBusinessEmails();
+      });
+      host.querySelector('[data-em-biz-dom-sel]')?.addEventListener('change', (e) => {
+        state.emailBusinessDomainFilter = e.target.value || 'all';
+        loadBusinessEmails();
+      });
+      let bizQTimer = 0;
+      host.querySelector('[data-em-biz-search]')?.addEventListener('input', (e) => {
+        state.emailBusinessQuery = e.target.value;
+        clearTimeout(bizQTimer);
+        bizQTimer = setTimeout(() => loadBusinessEmails({ silent: true }), 240);
+      });
+      host.querySelectorAll('[data-em-open-biz]').forEach((row) => {
+        const bid = row.dataset.emOpenBiz;
+        const openIt = () => loadBusinessEmailDetail(bid, { markRead: true });
+        row.addEventListener('click', openIt);
+        row.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openIt(); }
+        });
+      });
+      host.querySelector('[data-em-biz-read]')?.addEventListener('click', (e) => {
+        toggleBusinessEmailRead(e.currentTarget.dataset.emBizRead, e.currentTarget.dataset.emBizUnread === '1');
+      });
+      host.querySelectorAll('[data-em-biz-html]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const mid = btn.dataset.emBizHtml;
+          if (state.emailBusinessHtmlOpenIds.has(mid)) state.emailBusinessHtmlOpenIds.delete(mid);
+          else state.emailBusinessHtmlOpenIds.add(mid);
+          renderMainEmailInbox();
+        });
+      });
+      host.querySelector('[data-em-biz-del]')?.addEventListener('click', (e) => {
+        deleteBusinessEmailItem(e.currentTarget.dataset.emBizDel);
+      });
+      host.querySelectorAll('[data-crm2-copy]').forEach((b) => {
+        b.addEventListener('click', (e) => {
+          e.stopPropagation();
+          copyText(b.dataset.crm2Copy, b.dataset.crm2CopyMsg || `已复制：${b.dataset.crm2Copy}`);
+        });
+      });
+      return;
+    }
 
     if (state.emailMode === 'service') {
       const svcItems = state.emailServiceItems || [];
@@ -9051,13 +9405,7 @@
       `;
 
       host.querySelectorAll('[data-em-mode]').forEach((b) => {
-        b.addEventListener('click', () => {
-          const nextMode = b.dataset.emMode === 'service' ? 'service' : 'customer';
-          if (state.emailMode === nextMode) return;
-          state.emailMode = nextMode;
-          if (nextMode === 'service') loadServiceEmails();
-          else loadEmailThreads();
-        });
+        b.addEventListener('click', () => switchEmailMode(b.dataset.emMode));
       });
       host.querySelectorAll('[data-em-open-svc-rules]').forEach((b) => {
         b.addEventListener('click', () => openEmailServiceRulesModal());
@@ -9529,13 +9877,7 @@
     `;
 
     host.querySelectorAll('[data-em-mode]').forEach((b) => {
-      b.addEventListener('click', () => {
-        const nextMode = b.dataset.emMode === 'service' ? 'service' : 'customer';
-        if (state.emailMode === nextMode) return;
-        state.emailMode = nextMode;
-        if (nextMode === 'service') loadServiceEmails();
-        else loadEmailThreads();
-      });
+      b.addEventListener('click', () => switchEmailMode(b.dataset.emMode));
     });
     host.querySelector('[data-em-open-blocked]')?.addEventListener('click', () => {
       openEmailBlockedModal();
@@ -11340,6 +11682,19 @@
         loadBroadcastMarks({ silent: false });
         if (document.querySelector('[data-crm2-main-broadcasts]')) {
           loadBroadcastDashboard({ silent: true, selectId: state.bcSelectedCampaignId || msg.campaignId || '' });
+        }
+        return;
+      }
+      if (msg.type === 'email:business_received') {
+        if (!canViewBusinessMailbox()) return;
+        if (state.emailMode === 'business') {
+          loadBusinessEmails({ silent: true });
+          const targetBizId = msg.rootId || msg.businessMessageId || '';
+          if (targetBizId && state.emailBusinessSelectedId === targetBizId) {
+            loadBusinessEmailDetail(state.emailBusinessSelectedId, { markRead: false, silent: true });
+          }
+        } else {
+          loadEmailThreads({ silent: true });
         }
         return;
       }

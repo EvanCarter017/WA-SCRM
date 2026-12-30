@@ -1707,3 +1707,191 @@ test('service mail isolated reply: Cloudflare send, RFC 5322 threading, vendor f
     cleanupDir(dir);
   }
 });
+
+test('dedicated business@dalhoben.com 3rd slot: matrix CC routing, conversation thread grouping, zero pollution, silent zero-bell & strict s0010/supervisor/admin RBAC', async () => {
+  const dir = makeTempDir();
+  let srv;
+  try {
+    srv = await startTestServer(dir);
+    await srv.site.auth.createUser({ username: 'admin', password: 'AdminPass123!', name: '主管', role: 'admin', mustChange: false });
+    await srv.site.auth.createUser({ username: 'sup', password: 'SupPass123!', name: '监管', role: 'supervisor', mustChange: false });
+    await srv.site.auth.createUser({ username: 'tech', password: 'TechPass123!', name: '运维', role: 'tech', mustChange: false });
+    await srv.site.auth.createUser({ username: 'mango', password: 'MangoPass123!', name: '芒果', role: 'agent', site: 'mango', mustChange: false });
+    await srv.site.auth.createUser({ username: 'lijun', password: 'LijunPass123!', name: '李军', role: 'agent', site: 'lijun', mustChange: false });
+    srv.hub.service.setUserBoundStoreIds('mango', ['s0010']);
+    srv.hub.service.setUserBoundStoreIds('lijun', ['s0006']);
+
+    const adminCookie = await loginCookie(srv.base, 'admin', 'AdminPass123!');
+    const supCookie = await loginCookie(srv.base, 'sup', 'SupPass123!');
+    const techCookie = await loginCookie(srv.base, 'tech', 'TechPass123!');
+    const mangoCookie = await loginCookie(srv.base, 'mango', 'MangoPass123!');
+    const lijunCookie = await loginCookie(srv.base, 'lijun', 'LijunPass123!');
+
+    const t0 = new Date(Date.now() - 180_000).toISOString();
+    const t1 = new Date(Date.now() - 120_000).toISOString();
+    const t2 = new Date(Date.now() - 60_000).toISOString();
+    const t3 = new Date(Date.now() - 30_000).toISOString();
+    const t4 = new Date(Date.now() - 10_000).toISOString();
+
+    // 1. Matrix outbound CC #1 (even with SEO/agency pitch words that anti-spam would normally block for customer pool!)
+    const m1 = srv.hub.service.ingestInboundEmail({
+      fromEmail: 'alice@matrix-alpha.io',
+      fromName: 'Alice (Matrix A)',
+      toEmail: 'business@dalhoben.com',
+      headerTo: 'dr.smith@clinic.com',
+      headerCc: 'business@dalhoben.com',
+      subject: 'Boost your clinic SEO & partnership offer',
+      text: 'Hi Dr. Smith, we help clinics scale with bulk pricing and SEO growth.',
+      html: '<p>Hi Dr. Smith, <b>bulk pricing</b> attached.</p>',
+      messageId: '<mat-cc-1@matrix-alpha.io>',
+      attachments: [{
+        filename: 'catalog.pdf',
+        contentType: 'application/pdf',
+        contentBase64: Buffer.from('%PDF-1.4 sample').toString('base64'),
+      }],
+      occurredAt: t0,
+    });
+    assert.equal(m1.ok, true);
+    assert.equal(m1.businessRouted, true);
+    assert.equal(m1.parentId, '');
+    const rootId = m1.businessMessageId;
+
+    // 2. Prospect Reply-All #2 matched via RFC 5322 In-Reply-To -> grouped under rootId
+    const m2 = srv.hub.service.ingestInboundEmail({
+      fromEmail: 'dr.smith@clinic.com',
+      fromName: 'Dr. Smith',
+      toEmail: 'business@dalhoben.com',
+      headerTo: 'alice@matrix-alpha.io',
+      headerCc: 'business@dalhoben.com',
+      subject: 'Re: Boost your clinic SEO & partnership offer',
+      text: 'Interested! Can you share wholesale tiers for 20+ units?',
+      inReplyTo: '<mat-cc-1@matrix-alpha.io>',
+      references: '<mat-cc-1@matrix-alpha.io>',
+      messageId: '<prospect-reply-2@clinic.com>',
+      occurredAt: t1,
+    });
+    assert.equal(m2.businessRouted, true);
+    assert.equal(m2.parentId, rootId);
+
+    // 3. Matrix follow-up #3 WITHOUT In-Reply-To -> grouped via subject_norm + overlapping participant fallback!
+    const m3 = srv.hub.service.ingestInboundEmail({
+      fromEmail: 'alice@matrix-alpha.io',
+      fromName: 'Alice (Matrix A)',
+      toEmail: 'business@dalhoben.com',
+      headerTo: 'dr.smith@clinic.com',
+      headerCc: 'business@dalhoben.com',
+      subject: 'Re: Boost your clinic SEO & partnership offer',
+      text: 'Sure, here is our 20+ unit wholesale sheet.',
+      messageId: '<mat-cc-3@matrix-alpha.io>',
+      occurredAt: t2,
+    });
+    assert.equal(m3.businessRouted, true);
+    assert.equal(m3.parentId, rootId);
+
+    // 4. Highest-priority routing checks: beats internal-system-sender skip (billing@dalhoben.com) AND service rules (hello@apollo.io)
+    const m4 = srv.hub.service.ingestInboundEmail({
+      fromEmail: 'billing@dalhoben.com',
+      toEmail: 'business@dalhoben.com',
+      headerTo: 'partner@acme.org',
+      subject: 'Matrix Billing Copy',
+      text: 'Copy from billing@dalhoben.com',
+      messageId: '<mat-cc-4@dalhoben.com>',
+      occurredAt: t3,
+    });
+    assert.equal(m4.businessRouted, true, 'must bypass internal_system_sender ignore when addressed to business@dalhoben.com');
+
+    const m5 = srv.hub.service.ingestInboundEmail({
+      fromEmail: 'hello@apollo.io',
+      toEmail: 'business@dalhoben.com',
+      headerTo: 'lead@brand.co',
+      subject: 'Matrix Apollo Copy',
+      text: 'Copy from apollo.io',
+      messageId: '<mat-cc-5@apollo.io>',
+      occurredAt: t4,
+    });
+    assert.equal(m5.businessRouted, true, 'must route to business slot instead of service mail box');
+
+    // STRICT ZERO-POLLUTION & ZERO-BELL INVARIANT
+    assert.equal(srv.hub.db.prepare(`SELECT COUNT(*) AS n FROM crm_customers`).get().n, 0, 'zero crm_customers');
+    assert.equal(srv.hub.db.prepare(`SELECT COUNT(*) AS n FROM crm_email_threads`).get().n, 0, 'zero crm_email_threads');
+    assert.equal(srv.hub.db.prepare(`SELECT COUNT(*) AS n FROM crm_email_messages`).get().n, 0, 'zero crm_email_messages');
+    assert.equal(srv.hub.db.prepare(`SELECT COUNT(*) AS n FROM crm_email_service_messages`).get().n, 0, 'zero service mail leakage');
+    assert.equal(srv.hub.db.prepare(`SELECT COUNT(*) AS n FROM crm_email_blocked_log`).get().n, 0, 'zero false spam blocks');
+    assert.equal(srv.hub.db.prepare(`SELECT COUNT(*) AS n FROM crm_todos`).get().n, 0, 'zero crm_todos');
+    assert.equal(srv.hub.db.prepare(`SELECT COUNT(*) AS n FROM crm_notifications`).get().n, 0, 'zero bell notifications');
+
+    // 5. RBAC & Visibility on /api/crm/emails/threads counts + /api/crm/emails/business*
+    const mangoThreads = await (await fetch(`${srv.base}/api/crm/emails/threads`, { headers: { Cookie: mangoCookie } })).json();
+    assert.equal(mangoThreads.counts.canAccessBusinessMailbox, true);
+    assert.equal(mangoThreads.counts.businessTotal, 3);
+    assert.equal(mangoThreads.counts.businessUnread, 3);
+
+    const lijunThreads = await (await fetch(`${srv.base}/api/crm/emails/threads`, { headers: { Cookie: lijunCookie } })).json();
+    assert.equal(lijunThreads.counts.canAccessBusinessMailbox, false);
+    assert.equal(lijunThreads.counts.businessTotal, 0);
+    assert.equal(lijunThreads.counts.businessUnread, 0);
+
+    // Unauthorized agents & tech get 403
+    assert.equal((await fetch(`${srv.base}/api/crm/emails/business`, { headers: { Cookie: lijunCookie } })).status, 403);
+    assert.equal((await fetch(`${srv.base}/api/crm/emails/business/${encodeURIComponent(rootId)}`, { headers: { Cookie: lijunCookie } })).status, 403);
+    assert.equal((await fetch(`${srv.base}/api/crm/emails/business`, { headers: { Cookie: techCookie } })).status, 403);
+
+    // Read-only: NO reply route exists (404)
+    assert.equal((await fetch(`${srv.base}/api/crm/emails/business/${encodeURIComponent(rootId)}/reply`, {
+      method: 'POST',
+      headers: { Cookie: mangoCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'Should not exist' }),
+    })).status, 404);
+
+    // Supervisor can read (200) but cannot delete (403); Admin can read (200)
+    const supList = await fetch(`${srv.base}/api/crm/emails/business`, { headers: { Cookie: supCookie } });
+    assert.equal(supList.status, 200);
+    assert.equal((await supList.json()).items.length, 3);
+    assert.equal((await fetch(`${srv.base}/api/crm/emails/business/${encodeURIComponent(rootId)}`, {
+      method: 'DELETE',
+      headers: { Cookie: supCookie },
+    })).status, 403);
+    assert.equal((await fetch(`${srv.base}/api/crm/emails/business`, { headers: { Cookie: adminCookie } })).status, 200);
+
+    // 6. Mango list, domain filter, chronological thread detail, read toggle & cascade delete
+    const mgList = await (await fetch(`${srv.base}/api/crm/emails/business`, { headers: { Cookie: mangoCookie } })).json();
+    assert.equal(mgList.mailbox, 'business@dalhoben.com');
+    assert.equal(mgList.items.length, 3);
+    const rootItem = mgList.items.find((x) => x.id === rootId);
+    assert.equal(rootItem.messageCount, 3);
+    assert.equal(rootItem.headerTo, 'dr.smith@clinic.com');
+
+    const domFiltered = await (await fetch(`${srv.base}/api/crm/emails/business?senderDomain=matrix-alpha.io`, { headers: { Cookie: mangoCookie } })).json();
+    assert.equal(domFiltered.items.length, 1);
+    assert.equal(domFiltered.items[0].id, rootId);
+
+    const detail = await (await fetch(`${srv.base}/api/crm/emails/business/${encodeURIComponent(rootId)}`, { headers: { Cookie: mangoCookie } })).json();
+    assert.equal(detail.messages.length, 3);
+    assert.equal(detail.messages[0].fromEmail, 'alice@matrix-alpha.io');
+    assert.equal(detail.messages[0].attachments.length, 1);
+    assert.equal(detail.messages[1].fromEmail, 'dr.smith@clinic.com');
+    assert.equal(detail.messages[2].fromEmail, 'alice@matrix-alpha.io');
+    assert.equal(detail.item.unread, false);
+
+    const unreadAfterRead = await (await fetch(`${srv.base}/api/crm/emails/business`, { headers: { Cookie: mangoCookie } })).json();
+    assert.equal(unreadAfterRead.counts.unread, 2);
+
+    const markBack = await (await fetch(`${srv.base}/api/crm/emails/business/${encodeURIComponent(rootId)}/read`, {
+      method: 'POST',
+      headers: { Cookie: mangoCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ unread: true }),
+    })).json();
+    assert.equal(markBack.unread, true);
+
+    const del = await (await fetch(`${srv.base}/api/crm/emails/business/${encodeURIComponent(rootId)}`, {
+      method: 'DELETE',
+      headers: { Cookie: mangoCookie },
+    })).json();
+    assert.equal(del.deleted, true);
+    // Only m4 and m5 remain (root + its 2 children all cascade deleted)
+    assert.equal(srv.hub.db.prepare(`SELECT COUNT(*) AS n FROM crm_email_business_messages`).get().n, 2);
+  } finally {
+    await srv?.close();
+    cleanupDir(dir);
+  }
+});

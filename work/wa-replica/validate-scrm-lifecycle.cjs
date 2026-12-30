@@ -1402,6 +1402,28 @@ assert(
     '1A REPURCHASE & WA LIST PIN/SCROLL GATE: scoped repurchase tag guard, WA new/reply/pin top-scroll reset, and pinned visual styling must stay wired'
   );
 }
+// 27) Dedicated business@dalhoben.com 3rd Email Slot Gate (read-only CC archive, conversation grouping, s0010/sup/admin RBAC, zero bell/customer pollution)
+{
+  const crmDbSrc = read(path.join(__dirname, 'crm-hub-db.cjs'));
+  const emailSvcSrc = read(path.join(__dirname, 'crm-email-service.cjs'));
+  const crmHubSvcSrc = read(path.join(__dirname, 'crm-hub-service.cjs'));
+  const crmApiSrc = read(path.join(__dirname, 'crm-hub-api.cjs'));
+  assert(
+    crmDbSrc.includes('CREATE TABLE IF NOT EXISTS crm_email_business_messages') &&
+    crmDbSrc.includes('idx_crm_email_biz_msgs_parent') &&
+    emailSvcSrc.includes("const BUSINESS_MAILBOX_ADDRESS = 'business@dalhoben.com';") &&
+    emailSvcSrc.includes('function listBusinessEmails(') &&
+    emailSvcSrc.includes("type: 'email:business_received'") &&
+    crmHubSvcSrc.includes('listBusinessEmails: emailService.listBusinessEmails') &&
+    crmApiSrc.includes("pathname === '/api/crm/emails/business'") &&
+    !crmApiSrc.includes('/api/crm/emails/business/([^/]+)/reply') &&
+    crmV2Source.includes('data-crm2-business-inbox') &&
+    crmV2Source.includes('data-em-mode="business"') &&
+    crmV2Source.includes('data-em-biz-readonly') &&
+    builtCss.includes('.crm2-em-biz-readonly-foot'),
+    'BUSINESS CC SLOT GATE: business@dalhoben.com table, isolated router, read-only APIs (no reply), 3rd slot UI, and styles must stay wired'
+  );
+}
 const summary = {
   version: req.version,
   status: 'passed',

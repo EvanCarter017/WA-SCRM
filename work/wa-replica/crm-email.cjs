@@ -597,6 +597,13 @@ function normalizeMessageId(raw) {
   return '';
 }
 
+function extractEmailList(raw) {
+  const s = String(raw || '');
+  if (!s) return [];
+  const matches = s.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g) || [];
+  return Array.from(new Set(matches.map((x) => normalizeEmail(x)).filter(Boolean)));
+}
+
 function extractMessageIds(raw) {
   const s = String(raw || '');
   const out = [];
@@ -1409,6 +1416,7 @@ module.exports = {
   isInternalSystemSender,
   generateMessageId,
   normalizeMessageId,
+  extractEmailList,
   extractMessageIds,
   normalizeSubject,
   escapeHtml,
