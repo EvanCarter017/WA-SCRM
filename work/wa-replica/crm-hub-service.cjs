@@ -822,7 +822,7 @@ function createCrmHubService(db, opts = {}) {
     }
   }
 
-  function enrichZeroAmountAbandonedOrder(rawAmount, rawItems, isAbandoned) {
+  function enrichZeroAmountAbandonedOrder(rawAmount, rawItems, isAbandoned, { proxyImages = true } = {}) {
     const items = Array.isArray(rawItems) ? rawItems : [];
     const baseAmt = Number(rawAmount || 0);
     if (!isAbandoned || (Number.isFinite(baseAmt) && baseAmt > 0) || items.length === 0) {
@@ -853,7 +853,7 @@ function createCrmHubService(db, opts = {}) {
       const bareSkuTitle = !rawTitle || rawTitle.toUpperCase() === skuKey;
       const resolvedTitle = bareSkuTitle ? hit.productName : rawTitle;
       const rawImg = String(it.imageUrl || it.image_url || it.thumbnail || hit.imageUrl || '').trim();
-      const proxiedImg = rawImg ? registerCatalogImageUrl(rawImg) : '';
+      const resolvedImg = rawImg ? (proxyImages ? registerCatalogImageUrl(rawImg) : rawImg) : '';
       return {
         ...it,
         title: resolvedTitle,
@@ -862,7 +862,7 @@ function createCrmHubService(db, opts = {}) {
         unitPrice: hit.unitPrice,
         lineTotal,
         priceEstimated: true,
-        ...(proxiedImg ? { imageUrl: proxiedImg } : {}),
+        ...(resolvedImg ? { imageUrl: resolvedImg } : {}),
       };
     });
     if (!matchedAny || estTotal <= 0) {
@@ -873,6 +873,101 @@ function createCrmHubService(db, opts = {}) {
       amountEstimated: true,
       items: enrichedItems,
     };
+  }
+
+  function backfillZeroAmountAbandonedOrders(nowIso = new Date().toISOString()) {
+    const skuIndex = getCatalogSkuIndex();
+    if (!skuIndex || skuIndex.size === 0) {
+      return { ok: true, scanned: 0, updatedOrders: 0, updatedTodos: 0, updatedTimeline: 0, updatedNotifications: 0 };
+    }
+    const zeroRows = db.prepare(`
+      SELECT oms_order_id, customer_id, order_number, amount, items_json, pricing_json
+      FROM scrm_orders_mirror
+      WHERE (record_kind = 'abandoned' OR order_status = 'abandoned')
+        AND CAST(IFNULL(amount, 0) AS REAL) <= 0
+        AND IFNULL(items_json, '') NOT IN ('', '[]', 'null')
+    `).all();
+    if (zeroRows.length === 0) {
+      return { ok: true, scanned: 0, updatedOrders: 0, updatedTodos: 0, updatedTimeline: 0, updatedNotifications: 0 };
+    }
+    let updatedOrders = 0;
+    let updatedTodos = 0;
+    let updatedTimeline = 0;
+    let updatedNotifications = 0;
+    const replaceZeroMoney = (str, amt) => String(str || '')
+      .replace(/\(\$0(?:\.00)?\)/g, `($${amt})`)
+      .replace(/\$0\.00\b/g, `$${amt}`);
+
+    withTransaction(db, () => {
+      for (const row of zeroRows) {
+        const items = safeJsonParse(row.items_json, []);
+        const est = enrichZeroAmountAbandonedOrder(row.amount, items, true, { proxyImages: false });
+        if (!est.amountEstimated || !(Number(est.amount) > 0)) continue;
+        const nextPricing = safeJsonParse(row.pricing_json, {});
+        const pricingObj = (nextPricing && typeof nextPricing === 'object' && !Array.isArray(nextPricing)) ? { ...nextPricing } : {};
+        pricingObj.amountEstimated = true;
+        db.prepare(`
+          UPDATE scrm_orders_mirror
+          SET amount = ?, items_json = ?, pricing_json = ?, synced_at = ?
+          WHERE oms_order_id = ?
+        `).run(est.amount, JSON.stringify(est.items), JSON.stringify(pricingObj), nowIso, row.oms_order_id);
+        updatedOrders += 1;
+
+        const todos = db.prepare(`
+          SELECT id, title, detail_json FROM crm_todos
+          WHERE kind = 'abandoned_checkout' AND ref_order_id = ?
+        `).all(row.oms_order_id);
+        for (const t of todos) {
+          const nextTitle = replaceZeroMoney(t.title, est.amount);
+          const det = safeJsonParse(t.detail_json, {});
+          const nextDet = (det && typeof det === 'object' && !Array.isArray(det)) ? { ...det } : {};
+          if (Number(nextDet.amount || 0) <= 0) {
+            nextDet.amount = est.amount;
+            nextDet.amountEstimated = true;
+          }
+          const nextDetStr = JSON.stringify(nextDet);
+          if (nextTitle !== t.title || nextDetStr !== t.detail_json) {
+            db.prepare(`UPDATE crm_todos SET title = ?, detail_json = ?, updated_at = ? WHERE id = ?`)
+              .run(nextTitle, nextDetStr, nowIso, t.id);
+            updatedTodos += 1;
+          }
+        }
+
+        const ordNum = String(row.order_number || '').trim();
+        if (ordNum) {
+          const tls = db.prepare(`
+            SELECT id, detail FROM crm_timeline_events
+            WHERE customer_id = ? AND category = 'abandoned'
+              AND title LIKE '%' || ? || '%'
+              AND (detail LIKE '%$0.00%' OR detail LIKE '%$0 %')
+          `).all(row.customer_id, ordNum);
+          for (const tl of tls) {
+            const nextDetail = replaceZeroMoney(tl.detail, est.amount);
+            if (nextDetail !== tl.detail) {
+              db.prepare(`UPDATE crm_timeline_events SET detail = ? WHERE id = ?`).run(nextDetail, tl.id);
+              updatedTimeline += 1;
+            }
+          }
+
+          const refKey = `oms:${row.oms_order_id}:A`;
+          const notifs = db.prepare(`
+            SELECT id, title, detail, payload_json FROM crm_notifications
+            WHERE customer_id = ? AND (ref_key = ? OR detail LIKE '%' || ? || '%$0.00%')
+          `).all(row.customer_id, refKey, ordNum);
+          for (const nf of notifs) {
+            const nextTitle = replaceZeroMoney(nf.title, est.amount);
+            const nextDetail = replaceZeroMoney(nf.detail, est.amount);
+            const nextPayload = replaceZeroMoney(nf.payload_json, est.amount);
+            if (nextTitle !== nf.title || nextDetail !== nf.detail || nextPayload !== nf.payload_json) {
+              db.prepare(`UPDATE crm_notifications SET title = ?, detail = ?, payload_json = ?, updated_at = ? WHERE id = ?`)
+                .run(nextTitle, nextDetail, nextPayload, nowIso, nf.id);
+              updatedNotifications += 1;
+            }
+          }
+        }
+      }
+    });
+    return { ok: true, scanned: zeroRows.length, updatedOrders, updatedTodos, updatedTimeline, updatedNotifications };
   }
 
   function resolveAgentCheckoutDomain(user, preferredStoreIds = []) {
@@ -3622,7 +3717,7 @@ function createCrmHubService(db, opts = {}) {
       )
         ? existing.order_status
         : (order.orderStatus || 'pending_payment');
-      const effectiveAmount = (
+      let effectiveAmount = (
         matchedByOrderNumber &&
         Number(existing?.amount || 0) > 0 &&
         Number(order.amount || 0) <= 0
@@ -3688,13 +3783,23 @@ function createCrmHubService(db, opts = {}) {
       });
       const existingItems = existing ? safeJsonParse(existing.items_json, []) : [];
       const incomingItems = Array.isArray(order.items) ? order.items : [];
-      const effectiveItems = (
+      let effectiveItems = (
         matchedByOrderNumber &&
         existingItems.length > 0 &&
         scoreItemsRichness(existingItems) >= scoreItemsRichness(incomingItems)
       )
         ? existingItems
         : (incomingItems.length > 0 ? incomingItems : existingItems);
+      const isAbandonedRecord = recordKind === 'abandoned' || effectiveOrderStatus === 'abandoned';
+      let amountEstimatedOnIngest = false;
+      if (isAbandonedRecord && Number(effectiveAmount || 0) <= 0 && effectiveItems.length > 0) {
+        const enrichedAb = enrichZeroAmountAbandonedOrder(effectiveAmount, effectiveItems, true, { proxyImages: false });
+        if (enrichedAb.amountEstimated) {
+          effectiveAmount = enrichedAb.amount;
+          effectiveItems = enrichedAb.items;
+          amountEstimatedOnIngest = true;
+        }
+      }
       const effectiveRelationType = (
         matchedByOrderNumber &&
         existing &&
@@ -3803,6 +3908,11 @@ function createCrmHubService(db, opts = {}) {
           label: String(f?.label || f?.name || '').trim().slice(0, 100),
           amount: pickMoney(f?.amount, f?.total) ?? '0.00',
         })).filter((f) => f.label);
+      }
+      if (amountEstimatedOnIngest) {
+        nextPricing.amountEstimated = true;
+      } else if (Number(effectiveAmount || 0) > 0 && nextPricing.amountEstimated) {
+        delete nextPricing.amountEstimated;
       }
       const nextPricingJson = JSON.stringify(nextPricing);
 
@@ -3978,12 +4088,30 @@ function createCrmHubService(db, opts = {}) {
         // Coalesce repeated abandoned carts from the same customer cluster on the same store into 1 open todo.
         if (order.orderStatus === 'abandoned' && !normConvertedId) {
           const existingTodo = db.prepare(`
-            SELECT id FROM crm_todos
+            SELECT id, status, title, detail_json FROM crm_todos
             WHERE kind = 'abandoned_checkout' AND ref_order_id = ?
               AND status IN ('pending_cooldown', 'active', 'auto_resolved_by_payment')
             LIMIT 1
           `).get(order.id);
-          if (!existingTodo) {
+          const nextTitle = `弃单待催付 · ${ordNum} ($${effectiveAmount || '0.00'})`;
+          const nextDetail = JSON.stringify({
+            orderNumber: ordNum,
+            amount: effectiveAmount || '0.00',
+            ...(amountEstimatedOnIngest ? { amountEstimated: true } : {}),
+            checkoutUrl: order.checkoutUrl || null,
+            storeDomain: store.storeDomain,
+          });
+          if (existingTodo) {
+            if (
+              (existingTodo.status === 'pending_cooldown' || existingTodo.status === 'active') &&
+              Number(effectiveAmount || 0) > 0 &&
+              /\(\$0(?:\.00)?\)/.test(String(existingTodo.title || ''))
+            ) {
+              db.prepare(`UPDATE crm_todos SET title = ?, detail_json = ?, updated_at = ? WHERE id = ?`)
+                .run(nextTitle, nextDetail, nowIso, existingTodo.id);
+              todosChanged.push({ id: existingTodo.id, action: 'amount_enriched' });
+            }
+          } else {
             const { memberIds } = resolveCluster(cid);
             const ph = memberIds.map(() => '?').join(', ');
             const openClusterTodo = db.prepare(`
@@ -3993,8 +4121,6 @@ function createCrmHubService(db, opts = {}) {
                 AND status IN ('pending_cooldown', 'active')
               ORDER BY created_at DESC LIMIT 1
             `).get(...memberIds, store.storeId);
-            const nextTitle = `弃单待催付 · ${ordNum} ($${order.amount || '0.00'})`;
-            const nextDetail = JSON.stringify({ orderNumber: ordNum, amount: order.amount, checkoutUrl: order.checkoutUrl || null, storeDomain: store.storeDomain });
             if (openClusterTodo) {
               db.prepare(`
                 UPDATE crm_todos
@@ -5729,7 +5855,9 @@ function createCrmHubService(db, opts = {}) {
         return proxied && proxied !== it.imageUrl ? { ...it, imageUrl: proxied } : it;
       });
       const isAbandonedOrder = o.record_kind === 'abandoned' || o.order_status === 'abandoned';
+      const parsedPricing = safeJsonParse(o.pricing_json, {});
       const enriched = enrichZeroAmountAbandonedOrder(o.amount, baseItems, isAbandonedOrder);
+      const isAmountEstimated = Boolean(enriched.amountEstimated || (isAbandonedOrder && parsedPricing && parsedPricing.amountEstimated));
       return {
         omsOrderId: o.oms_order_id,
         recordKind: o.record_kind,
@@ -5746,7 +5874,7 @@ function createCrmHubService(db, opts = {}) {
         orderStatus: o.order_status,
         fulfillmentStatus: o.fulfillment_status,
         amount: enriched.amount,
-        amountEstimated: enriched.amountEstimated,
+        amountEstimated: isAmountEstimated,
         refundedAmount: o.refunded_amount,
         currency: o.currency,
         paymentMethod: o.payment_method,
@@ -5756,7 +5884,7 @@ function createCrmHubService(db, opts = {}) {
         shippedAt: o.shipped_at,
         deliveredAt: o.delivered_at,
         items: enriched.items,
-        pricing: safeJsonParse(o.pricing_json, {}),
+        pricing: parsedPricing,
         shipments: safeJsonParse(o.shipments_json, []),
         relatedChildOrders: safeJsonParse(o.related_child_orders_json, []),
         shippingAddress: vm.isMasked ? piiGuard.maskShippingAddress(rawShipAddr) : rawShipAddr,
@@ -7170,6 +7298,7 @@ function createCrmHubService(db, opts = {}) {
         viewerAgent
       );
       const det = safeJsonParse(r.detail_json, {});
+      let displayTitle = r.title;
       if (det && typeof det === 'object') {
         const rawUrl = det.checkoutUrl || r.order_checkout_url || '';
         if (rawUrl) det.checkoutUrl = rewriteCheckoutUrlForViewer(rawUrl, user, [r.store_id]);
@@ -7178,6 +7307,7 @@ function createCrmHubService(db, opts = {}) {
           if (est.amountEstimated) {
             det.amount = est.amount;
             det.amountEstimated = true;
+            displayTitle = String(displayTitle || '').replace(/\(\$0(?:\.00)?\)/g, `($${est.amount})`);
           }
         }
       }
@@ -7197,7 +7327,7 @@ function createCrmHubService(db, opts = {}) {
         refTrackingNumber: r.ref_tracking_number,
         dueAt: r.due_at,
         activatedAt: r.activated_at,
-        title: vm.bodyMasking ? piiGuard.maskBodyText(r.title) : r.title,
+        title: vm.bodyMasking ? piiGuard.maskBodyText(displayTitle) : displayTitle,
         detail: sanitizeTodoDetailForViewer(det, vm),
         recoveryMail: sanitizeRecoveryMailMeta({
           ...safeJsonParse(r.recovery_mail_meta_json, {}),
@@ -7972,6 +8102,7 @@ function createCrmHubService(db, opts = {}) {
     try { runMergeLaomaoToGuanghui(); } catch {}
     try { runTeamAssetMigration(); } catch {}
     try { runAbandonedRecoveryBackfill(); } catch {}
+    try { backfillZeroAmountAbandonedOrders(); } catch {}
     try { emailService.runServiceMailAutoMigration(); } catch {}
   }
 
@@ -8426,6 +8557,8 @@ function createCrmHubService(db, opts = {}) {
           nowIso,
           JSON.stringify(cleanPayload)
         );
+        cachedCatalogSkuIndex = { version: '', map: new Map() };
+        try { backfillZeroAmountAbandonedOrders(nowIso); } catch {}
         return {
           ...formatCatalogSnapshotRow(readCatalogSnapshotRow('global'), { storeId }),
           updated: true,
@@ -8479,6 +8612,7 @@ function createCrmHubService(db, opts = {}) {
     runMergeLaomaoToGuanghui,
     runTeamAssetMigration,
     runAbandonedRecoveryBackfill,
+    backfillZeroAmountAbandonedOrders,
     reconcileAllClusterTiers,
     resolveCluster,
     getUserBoundStoreIds,

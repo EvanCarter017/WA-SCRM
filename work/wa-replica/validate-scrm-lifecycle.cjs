@@ -1026,6 +1026,8 @@ assert(
   assert(
     // (1) Customer list A/B cart & abandoned amount + Space-hold canvas drag mode
     crmServiceSource.includes('computeScopedCartAndAbandonedAmounts') &&
+    crmServiceSource.includes('backfillZeroAmountAbandonedOrders') &&
+    crmServiceSource.includes('amountEstimatedOnIngest') &&
     crmV2Source.includes('crm2-pot-amt') &&
     crmV2Source.includes('crm2-cart-total-chip') &&
     crmV2Source.includes('ensureTableSpacePanWired') &&

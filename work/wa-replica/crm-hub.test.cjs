@@ -5852,6 +5852,54 @@ test('41. S-tier multi-domain dedupe, real customer push name, $0 abandoned cata
     assert.equal(abOrd.items[0].priceEstimated, true);
     assert.equal(abOrd.checkoutUrl, 'https://www.dalhoben.com/checkout?restore=eyJ0ZXN0IjoxfQ', 'Rewritten to mango store domain');
 
+    // Ingest-time persistence check: scrm_orders_mirror, crm_todos.title, crm_timeline_events, crm_notifications & listCustomers all reflect $147.00 (zero $0.00 leaks!)
+    const mirrorRow = app.crmHub.db.prepare(`SELECT amount, pricing_json FROM scrm_orders_mirror WHERE oms_order_id = 'v2:chk_v2_lead_41001'`).get();
+    assert.equal(mirrorRow.amount, '147.00', 'scrm_orders_mirror must persist catalog-estimated amount on ingest');
+    assert.equal(JSON.parse(mirrorRow.pricing_json).amountEstimated, true);
+    const abTodoRow = app.crmHub.db.prepare(`SELECT title, detail_json FROM crm_todos WHERE kind = 'abandoned_checkout' AND ref_order_id = 'v2:chk_v2_lead_41001'`).get();
+    assert.ok(abTodoRow && abTodoRow.title.includes('($147.00)'), `crm_todos.title must reflect $147.00, got: ${abTodoRow?.title}`);
+    assert.equal(JSON.parse(abTodoRow.detail_json).amount, '147.00');
+    const abTlRow = app.crmHub.db.prepare(`SELECT detail FROM crm_timeline_events WHERE customer_id = ? AND category = 'abandoned' AND title LIKE '%#CHK-V2-41001%'`).get(cid);
+    assert.ok(abTlRow && abTlRow.detail.includes('$147.00'), `timeline detail must reflect $147.00, got: ${abTlRow?.detail}`);
+    const listRes = app.crmHub.service.listCustomers({}, mango);
+    const listRow = listRes.items.find((x) => x.id === cid);
+    assert.ok(listRow && Number(listRow.abandonedAmount || 0) >= 147, `listCustomers abandonedAmount must include $147.00, got: ${listRow?.abandonedAmount}`);
+
+    // Retroactive backfill test: pre-existing $0.00 abandoned row + todo + timeline + notification get repaired cleanly
+    app.crmHub.db.prepare(`
+      INSERT INTO scrm_orders_mirror(
+        oms_order_id, customer_id, record_kind, store_id, store_domain, order_number, order_number_key,
+        order_status, fulfillment_status, amount, currency, placed_at, items_json, pricing_json, updated_at, synced_at
+      ) VALUES ('v2:chk_v2_lead_legacy0', ?, 'abandoned', 'v2', 'v2.vialcovepeptides.com', '#CHK-V2-LEG0', 'CHKV2LEG0',
+        'abandoned', 'unfulfilled', '0.00', 'USD', ?, ?, '{}', ?, ?)
+    `).run(cid, tAb, JSON.stringify([{ sku: 'LC216', title: 'LC216', qty: 1, unitPrice: '0.00' }]), tAb, tAb);
+    app.crmHub.db.prepare(`
+      INSERT INTO crm_todos(
+        id, customer_id, store_id, assigned_site, kind, status, priority, badge, ref_order_id, title, detail_json, created_at, updated_at
+      ) VALUES ('todo_leg0', ?, 'v2', 'mango', 'abandoned_checkout', 'active', 'high', '弃单待催付', 'v2:chk_v2_lead_legacy0',
+        '弃单待催付 · #CHK-V2-LEG0 ($0.00)', '{"orderNumber":"#CHK-V2-LEG0","amount":"0.00"}', ?, ?)
+    `).run(cid, tAb, tAb);
+    app.crmHub.db.prepare(`
+      INSERT INTO crm_timeline_events(id, customer_id, store_id, category, title, detail, actor, occurred_at, created_at)
+      VALUES ('tl_leg0', ?, 'v2', 'abandoned', '新弃单 · #CHK-V2-LEG0', 'v2.vialcovepeptides.com · $0.00 USD', 'oms', ?, ?)
+    `).run(cid, tAb, tAb);
+    app.crmHub.db.prepare(`
+      INSERT INTO crm_notifications(id, kind, customer_id, store_id, target_owner, status, title, detail, payload_json, ref_key, created_at, updated_at)
+      VALUES ('nf_leg0', 'abandoned', ?, 'v2', 'mango', 'pending', '新弃单提醒', '新弃单 #CHK-V2-LEG0 ($0.00)', '{"reason":"新弃单 #CHK-V2-LEG0 ($0.00)"}', 'oms:v2:chk_v2_lead_legacy0:A', ?, ?)
+    `).run(cid, tAb, tAb);
+
+    const bf = app.crmHub.service.backfillZeroAmountAbandonedOrders(nowIso);
+    assert.equal(bf.updatedOrders, 1);
+    assert.equal(bf.updatedTodos, 1);
+    assert.equal(bf.updatedTimeline, 1);
+    assert.equal(bf.updatedNotifications, 1);
+    assert.equal(app.crmHub.db.prepare(`SELECT amount FROM scrm_orders_mirror WHERE oms_order_id = 'v2:chk_v2_lead_legacy0'`).get().amount, '69.00');
+    assert.ok(app.crmHub.db.prepare(`SELECT title FROM crm_todos WHERE id = 'todo_leg0'`).get().title.includes('($69.00)'));
+    assert.ok(app.crmHub.db.prepare(`SELECT detail FROM crm_timeline_events WHERE id = 'tl_leg0'`).get().detail.includes('$69.00'));
+    assert.ok(app.crmHub.db.prepare(`SELECT detail FROM crm_notifications WHERE id = 'nf_leg0'`).get().detail.includes('$69.00'));
+    // Second run is strictly idempotent (0 updates)
+    assert.equal(app.crmHub.service.backfillZeroAmountAbandonedOrders(nowIso).updatedOrders, 0);
+
     // Admin keeps original unmodified checkoutUrl
     const adm360 = app.crmHub.service.getCustomer360(cid, admin);
     const abAdm = adm360.orders.find((o) => o.omsOrderId === 'v2:chk_v2_lead_41001');
