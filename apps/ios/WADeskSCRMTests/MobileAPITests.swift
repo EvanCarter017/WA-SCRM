@@ -890,7 +890,7 @@ final class MobileAPITests: XCTestCase {
             "site": "mango",
             "isGroup": false,
         ]
-        XCTAssertEqual(PushPayloadParser.parseDeepLink(from: waPayload), .chat("17873156274@c.us"))
+        XCTAssertEqual(PushPayloadParser.parseDeepLink(from: waPayload), .chat(site: "mango", chatId: "17873156274@c.us"))
         XCTAssertEqual(PushPayloadParser.extractChatId(from: waPayload), "17873156274@c.us")
 
         // 2. Email inbound CRM push -> routes straight to Email thread
