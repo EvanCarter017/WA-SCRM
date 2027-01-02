@@ -7,11 +7,10 @@ import Foundation
 /// Enables 0ms cold-launch hydration before the splash animation finishes, while live Stage-1/Stage-2
 /// API calls refresh silently in the background.
 public struct WorkspaceColdStartSnapshot: Codable, Sendable, Equatable {
-    public static let currentSchemaVersion = 4
+    public static let currentSchemaVersion = 3
 
     public let schemaVersion: Int
     public let site: String
-    public let sites: [String]
     public let username: String
     public let savedAtMs: Int64
     public let directChats: [ChatSummary]
@@ -25,23 +24,21 @@ public struct WorkspaceColdStartSnapshot: Codable, Sendable, Equatable {
     public let crmNotifPendingCount: Int
     public let emailCounts: EmailCounts
     public let lastEventSeq: Int
-    public let cursorsBySite: [String: Int]
     public let emailThreads: [EmailThreadSummary]
     public let crmNotificationsPending: [CRMNotificationItem]
     public let crmCustomers: [CRMCustomerListItem]
     public let crmTodosActive: [CRMTodoItem]
 
     enum CodingKeys: String, CodingKey {
-        case schemaVersion, site, sites, username, savedAtMs
+        case schemaVersion, site, username, savedAtMs
         case directChats, archivedDirectChats, groupChats, waAccounts, tags, chatGroups
-        case directUnreadCount, groupUnreadCount, crmNotifPendingCount, emailCounts, lastEventSeq, cursorsBySite
+        case directUnreadCount, groupUnreadCount, crmNotifPendingCount, emailCounts, lastEventSeq
         case emailThreads, crmNotificationsPending, crmCustomers, crmTodosActive
     }
 
     public init(
         schemaVersion: Int = WorkspaceColdStartSnapshot.currentSchemaVersion,
         site: String,
-        sites: [String] = [],
         username: String,
         savedAtMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
         directChats: [ChatSummary],
@@ -55,7 +52,6 @@ public struct WorkspaceColdStartSnapshot: Codable, Sendable, Equatable {
         crmNotifPendingCount: Int,
         emailCounts: EmailCounts,
         lastEventSeq: Int,
-        cursorsBySite: [String: Int] = [:],
         emailThreads: [EmailThreadSummary] = [],
         crmNotificationsPending: [CRMNotificationItem] = [],
         crmCustomers: [CRMCustomerListItem] = [],
@@ -63,7 +59,6 @@ public struct WorkspaceColdStartSnapshot: Codable, Sendable, Equatable {
     ) {
         self.schemaVersion = schemaVersion
         self.site = site
-        self.sites = sites.isEmpty ? (site.isEmpty ? [] : [site]) : sites
         self.username = username
         self.savedAtMs = savedAtMs
         self.directChats = directChats
@@ -77,7 +72,6 @@ public struct WorkspaceColdStartSnapshot: Codable, Sendable, Equatable {
         self.crmNotifPendingCount = crmNotifPendingCount
         self.emailCounts = emailCounts
         self.lastEventSeq = lastEventSeq
-        self.cursorsBySite = cursorsBySite
         self.emailThreads = emailThreads
         self.crmNotificationsPending = crmNotificationsPending
         self.crmCustomers = crmCustomers
@@ -88,8 +82,6 @@ public struct WorkspaceColdStartSnapshot: Codable, Sendable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         schemaVersion = (try? c.decode(Int.self, forKey: .schemaVersion)) ?? 1
         site = try c.decode(String.self, forKey: .site)
-        let decodedSites = (try? c.decodeIfPresent([String].self, forKey: .sites)) ?? []
-        sites = decodedSites.isEmpty ? (site.isEmpty ? [] : [site]) : decodedSites
         username = try c.decode(String.self, forKey: .username)
         savedAtMs = (try? c.decodeIfPresent(Int64.self, forKey: .savedAtMs)) ?? 0
         directChats = (try? c.decodeIfPresent([ChatSummary].self, forKey: .directChats)) ?? []
@@ -103,7 +95,6 @@ public struct WorkspaceColdStartSnapshot: Codable, Sendable, Equatable {
         crmNotifPendingCount = (try? c.decodeIfPresent(Int.self, forKey: .crmNotifPendingCount)) ?? 0
         emailCounts = (try? c.decodeIfPresent(EmailCounts.self, forKey: .emailCounts)) ?? .empty
         lastEventSeq = (try? c.decodeIfPresent(Int.self, forKey: .lastEventSeq)) ?? 0
-        cursorsBySite = (try? c.decodeIfPresent([String: Int].self, forKey: .cursorsBySite)) ?? [:]
         emailThreads = (try? c.decodeIfPresent([EmailThreadSummary].self, forKey: .emailThreads)) ?? []
         crmNotificationsPending = (try? c.decodeIfPresent([CRMNotificationItem].self, forKey: .crmNotificationsPending)) ?? []
         crmCustomers = (try? c.decodeIfPresent([CRMCustomerListItem].self, forKey: .crmCustomers)) ?? []

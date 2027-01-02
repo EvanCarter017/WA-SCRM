@@ -245,7 +245,7 @@ struct ScriptsManagerView: View {
                     try await appState.api.recordScriptUse(id: scriptId)
                 }
                 pickingCustomerForScript = nil
-                appState.openChatWithPrefilledDraft(target.chatId, text: script.foreignText, site: target.site)
+                appState.openChatWithPrefilledDraft(target.chatId, text: script.foreignText)
             }
         }
         .alert("新建话术分组", isPresented: $showCreateGroupAlert) {
@@ -650,7 +650,6 @@ struct MaterialsManagerView: View {
                     stagedSendItems = []
                     let acc = target.account
                     let cid = target.chatId
-                    let targetSite = target.site
                     let targetName = target.name
                     appState.runOnlineSync("发送素材") {
                         for item in items {
@@ -659,15 +658,14 @@ struct MaterialsManagerView: View {
                                     account: acc,
                                     to: cid,
                                     materialId: mat.id,
-                                    caption: item.caption.trimmingCharacters(in: .whitespacesAndNewlines),
-                                    site: targetSite
+                                    caption: item.caption.trimmingCharacters(in: .whitespacesAndNewlines)
                                 )
                             }
                         }
                         await appState.refreshAllChats()
                     }
                     appState.showToast("已发送素材给 \(targetName)")
-                    appState.openChatFromPush(cid, site: targetSite)
+                    appState.openChatFromPush(cid)
                 },
                 onCancel: {
                     sendPreviewPresentation = nil
@@ -1532,7 +1530,7 @@ struct PriceListToolView: View {
                 pendingQuoteTextForCustomer = nil
                 picked.removeAll()
                 if !text.isEmpty {
-                    appState.openChatWithPrefilledDraft(target.chatId, text: text, site: target.site)
+                    appState.openChatWithPrefilledDraft(target.chatId, text: text)
                 }
             }
         }
@@ -1572,46 +1570,6 @@ struct AccountsAndAISettingsView: View {
     var body: some View {
         @Bindable var state = appState
         List {
-            if appState.isMultiSiteSession {
-                Section {
-                    ForEach(appState.boundSites, id: \.self) { sid in
-                        let st = appState.siteStatuses.first(where: { $0.site == sid })
-                        let siteAccs = appState.waAccounts.filter { $0.site == sid }
-                        let onlineCnt = siteAccs.filter { $0.state == "online" }.count
-                        HStack(spacing: 10) {
-                            Circle()
-                                .fill((st?.ok ?? true) ? WADeskTheme.waGreen : WADeskTheme.dangerRed)
-                                .frame(width: 8, height: 8)
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    Text(sid)
-                                        .font(.subheadline.weight(.semibold))
-                                    if sid == appState.session?.site {
-                                        Text("主子站")
-                                            .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(WADeskTheme.primaryBlue)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 1.5)
-                                            .background(WADeskTheme.primaryBlue.opacity(0.12), in: Capsule())
-                                    }
-                                }
-                                Text(st?.ok == false ? "离线/连接异常（不影响其他子站）" : "\(onlineCnt)/\(siteAccs.count) 个 WA 号在线 · 底层独立隔离")
-                                    .font(.caption)
-                                    .foregroundStyle(st?.ok == false ? WADeskTheme.dangerRed : .secondary)
-                            }
-                            Spacer()
-                            if let chatsCnt = st?.chatsCount {
-                                Text("\(chatsCnt) 会话")
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                } header: {
-                    Text("已逻辑合并的子站（\(appState.boundSites.count) 个 · 底层隔离）")
-                }
-            }
-
             Section("WhatsApp 号码与对外英文名") {
                 if appState.waAccounts.isEmpty {
                     Text("暂无已连接号码").foregroundStyle(.secondary)
@@ -1619,7 +1577,7 @@ struct AccountsAndAISettingsView: View {
                     ForEach(appState.waAccounts) { acc in
                         Button {
                             editingRepAccount = acc
-                            repNameDraft = appState.mockStore.repName(for: acc)
+                            repNameDraft = appState.mockStore.repNamesByAccount[acc.account] ?? ""
                         } label: {
                             HStack(spacing: 10) {
                                 Circle()
@@ -1627,7 +1585,7 @@ struct AccountsAndAISettingsView: View {
                                     .frame(width: 9, height: 9)
                                 VStack(alignment: .leading, spacing: 2) {
                                     HStack(spacing: 6) {
-                                        Text(acc.labelWithSite(showSite: appState.isMultiSiteSession))
+                                        Text(acc.displayLabel)
                                             .font(.subheadline.weight(.medium))
                                             .foregroundStyle(.primary)
                                         Text(acc.state == "online" ? "在线" : "离线")
@@ -1641,7 +1599,7 @@ struct AccountsAndAISettingsView: View {
                                     }
                                 }
                                 Spacer()
-                                let rep = appState.mockStore.repName(for: acc)
+                                let rep = appState.mockStore.repNamesByAccount[acc.account] ?? ""
                                 Text(rep.isEmpty ? "设英文名" : "英文名：\(rep)")
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(rep.isEmpty ? .secondary : WADeskTheme.primaryBlue)
@@ -1655,11 +1613,10 @@ struct AccountsAndAISettingsView: View {
                 Picker("本子站兜底默认人设", selection: Binding(
                     get: { appState.mockStore.subsiteDefaultPersonaId },
                     set: { newPersonaId in
-                        let multi = appState.isMultiSiteSession
                         appState.mockStore.subsiteDefaultPersonaId = newPersonaId
                         appState.syncFromMockStore()
                         appState.runOnlineSync("默认 AI 人设") {
-                            try await appState.api.updateWorkspaceMeta(defaultPersonaId: newPersonaId, multiSiteSync: multi)
+                            try await appState.api.updateWorkspaceMeta(defaultPersonaId: newPersonaId)
                         }
                     }
                 )) {
@@ -1770,7 +1727,7 @@ struct AccountsAndAISettingsView: View {
                     HStack {
                         Text("当前员工")
                         Spacer()
-                        Text(session.isMultiSite ? "\(session.displayName) · \(session.effectiveSites.count) 个子站" : "\(session.displayName) · \(session.site)")
+                        Text("\(session.displayName) · \(session.site)")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     HStack {
@@ -1849,13 +1806,10 @@ struct AccountsAndAISettingsView: View {
                 if let acc = editingRepAccount {
                     let cleanRep = repNameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                     let accId = acc.account
-                    let accKey = acc.accountKey
-                    let targetSite = acc.site
-                    let multi = appState.isMultiSiteSession
-                    appState.mockStore.repNamesByAccount[accKey] = cleanRep
+                    appState.mockStore.repNamesByAccount[accId] = cleanRep
                     appState.syncFromMockStore()
                     appState.runOnlineSync("保存对外英文名") {
-                        try await appState.api.updateWorkspaceMeta(repAccount: accId, repName: cleanRep, site: targetSite, multiSiteSync: multi)
+                        try await appState.api.updateWorkspaceMeta(repAccount: accId, repName: cleanRep)
                     }
                     appState.showToast("已保存 \(acc.name) 的对外英文名")
                 }

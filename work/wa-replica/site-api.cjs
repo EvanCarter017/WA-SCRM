@@ -34,7 +34,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
-const { openAuth, validPassword, userAllowedSites, userCanAccessSite } = require('./site-auth.cjs');
+const { openAuth, validPassword } = require('./site-auth.cjs');
 const { openData } = require('./site-data.cjs');
 const { openMaterials, MAX_FILE_BYTES: MAX_MATERIAL_BYTES, MAX_THUMB_BYTES: MAX_MATERIAL_THUMB_BYTES } = require('./materials-store.cjs');
 const { openScripts } = require('./scripts-store.cjs');
@@ -711,7 +711,7 @@ const EMPLOYEE = /^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$/;
 const STATUS = {
   'invalid-request': 400, 'invalid-password': 400, 'key-conflict': 400, 'not-signed-in': 401, 'invalid-credentials': 401,
   'password-change-required': 403, 'forbidden': 403, 'read-only': 403, 'version-conflict': 409, 'too-long': 413, 'too-many-attempts': 429,
-  'invalid-username': 400, 'invalid-name': 400, 'invalid-role': 400, 'own-account': 400, 'unknown-user': 404, 'unknown-site': 404, 'username-taken': 409,
+  'invalid-username': 400, 'invalid-name': 400, 'invalid-role': 400, 'own-account': 400, 'unknown-user': 404, 'username-taken': 409,
   'workspace-exists': 409, 'workspace-full': 409, 'workspace-low-memory': 409, 'workspace-busy': 409, 'workspace-unknown-site': 409, 'workspace-unknown-slot': 404, 'workspace-slot-limit': 409, 'workspace-unavailable': 503,
   'slot-quota-reached': 409, 'slot-occupied': 409,
   'not-found': 404, 'group-not-empty': 409, 'duplicate-name': 409, 'limit-reached': 409, 'invalid-file': 400, 'invalid-shortcut': 400,
@@ -1706,9 +1706,9 @@ function create({ dir, siteId = 'default', now, workspaces = null, pgBridge: inj
   const authenticate = req => auth.sessionUser(cookieToken(req));
   // May this request use the other services of the server (the AI relay)? Signed in, and no password change pending.
   const allows = req => { const user = authenticate(req); return Boolean(user && !user.mustChangePassword); };
-  // Who may read this sub-site's data: its authorized employee(s) (primary or bound extra site), and every supervisor and administrator (never tech ops).
-  const mayRead = user => (user.role === 'supervisor' || user.role === 'admin') || (user.role === 'agent' && userCanAccessSite(user, siteId));
-  const mayWrite = user => user.role === 'agent' && userCanAccessSite(user, siteId);
+  // Who may read this sub-site's data: its own employee, and every supervisor and administrator (never tech ops).
+  const mayRead = user => (user.role === 'supervisor' || user.role === 'admin') || (user.role === 'agent' && user.site === siteId);
+  const mayWrite = user => user.role === 'agent' && user.site === siteId;
 
   function signedIn(req, { allowPendingPassword = false } = {}) {
     const user = authenticate(req);
@@ -1783,7 +1783,7 @@ function create({ dir, siteId = 'default', now, workspaces = null, pgBridge: inj
   // An employee's sub-site stops with the account, so that its place is free for another — unless another
   // employee of the same sub-site can still sign in. The account is off whatever comes of this.
   async function workspaceOff(actor, target) {
-    if (!workspaces || target.role !== 'agent' || auth.listUsers().some(user => user.role === 'agent' && !user.disabled && userAllowedSites(user).includes(target.site))) return {};
+    if (!workspaces || target.role !== 'agent' || auth.listUsers().some(user => user.site === target.site && !user.disabled)) return {};
     // A name no sub-site can have, or the first server's own, has no sub-site to stop.
     if (!SITE_ID.test(target.site) || RESERVED.includes(target.site) || target.site === siteId) return {};
     try {
@@ -1889,7 +1889,7 @@ function create({ dir, siteId = 'default', now, workspaces = null, pgBridge: inj
   // not deleted here: its data would stay behind. A sub-site another account still has is said so (shared).
   async function workspaceRemove(actor, target) {
     if (target.role !== 'agent') return {};
-    if (auth.listUsers().some(user => user.role === 'agent' && user.username !== target.username && userAllowedSites(user).includes(target.site))) return { shared: true };
+    if (auth.listUsers().some(user => user.site === target.site && user.username !== target.username)) return { shared: true };
     if (!workspaces) throw problem('workspace-unavailable');
     if (!SITE_ID.test(target.site) || RESERVED.includes(target.site) || target.site === siteId) return {};
     try {
@@ -2500,107 +2500,9 @@ function create({ dir, siteId = 'default', now, workspaces = null, pgBridge: inj
       const result = await job;
       return { body: result };
     },
-    'GET /api/auth/users': async req => {
+    'GET /api/auth/users': req => {
       manager(req);
-      const users = auth.listUsers();
-      const siteLinks = typeof auth.listSiteLinks === 'function' ? auth.listSiteLinks() : [];
-      const siteSet = new Set();
-      for (const u of users) {
-        if (u.site && SITE_ID.test(u.site) && !RESERVED.includes(u.site) && u.site !== 'master') siteSet.add(u.site);
-        for (const s of (u.extraSites || [])) if (SITE_ID.test(s) && !RESERVED.includes(s) && s !== 'master') siteSet.add(s);
-      }
-      for (const [sa, sb] of siteLinks) {
-        if (SITE_ID.test(sa) && !RESERVED.includes(sa) && sa !== 'master') siteSet.add(sa);
-        if (SITE_ID.test(sb) && !RESERVED.includes(sb) && sb !== 'master') siteSet.add(sb);
-      }
-      if (workspaces) {
-        try {
-          const wsList = await workspaces.list();
-          for (const ws of (wsList?.sites || [])) {
-            if (ws?.id && SITE_ID.test(ws.id) && !RESERVED.includes(ws.id) && ws.id !== 'master') siteSet.add(ws.id);
-          }
-        } catch {}
-      }
-      return {
-        body: {
-          users: users.map(({ username, name, role, site, extraSites, sites, mustChangePassword, disabled }) => ({
-            username,
-            name,
-            role,
-            site,
-            extraSites: extraSites || [],
-            sites: sites || (site ? [site] : []),
-            mustChangePassword,
-            disabled,
-          })),
-          availableSites: [...siteSet].sort(),
-          siteLinks,
-        },
-      };
-    },
-    'POST /api/auth/users/sites': async req => {
-      const actor = manager(req), body = await readJson(req);
-      const target = managed(actor, body.username);
-      if (target.role !== 'agent') throw problem('invalid-role');
-      const rawList = Array.isArray(body.extraSites)
-        ? body.extraSites
-        : (Array.isArray(body.sites) ? body.sites : null);
-      if (!rawList) throw problem('invalid-request');
-      const knownSites = new Set();
-      for (const u of auth.listUsers()) {
-        if (u.site) knownSites.add(String(u.site).trim().toLowerCase());
-      }
-      if (workspaces) {
-        try {
-          const wsList = await workspaces.list();
-          for (const ws of (wsList?.sites || [])) {
-            if (ws?.id) knownSites.add(String(ws.id).trim().toLowerCase());
-          }
-        } catch {}
-      }
-      try {
-        for (const f of fs.readdirSync(dir)) {
-          const m = /^(?:site|wa|openwa)-([a-z0-9][a-z0-9-]*)(?:\.db|\.env)$/.exec(f);
-          if (m && m[1] && !RESERVED.includes(m[1]) && m[1] !== 'master') knownSites.add(m[1]);
-        }
-      } catch {}
-      const primary = String(target.site || '').trim().toLowerCase();
-      const validated = [];
-      for (const raw of rawList) {
-        const slug = String(raw || '').trim().toLowerCase();
-        if (!slug || slug === primary) continue;
-        if (!SITE_ID.test(slug) || RESERVED.includes(slug) || slug === 'master') throw problem('invalid-request');
-        if (knownSites.size > 0 && !knownSites.has(slug)) throw problem('unknown-site');
-        if (!validated.includes(slug)) validated.push(slug);
-      }
-      const beforeUsers = auth.listUsers();
-      const beforeComp = new Set(userAllowedSites(target));
-      const updated = auth.setUserSites(target.username, validated);
-      const afterComp = new Set(userAllowedSites(updated));
-      if (pgBridge?.invalidateGrantCache) {
-        const affectedSites = new Set([...beforeComp, ...afterComp]);
-        for (const u of beforeUsers) {
-          if (u.role === 'agent' && (u.username === updated.username || affectedSites.has(String(u.site || '').toLowerCase()))) {
-            pgBridge.invalidateGrantCache(u.username);
-          }
-        }
-      }
-      overviewCache.clear();
-      customersCache.clear();
-      const siteLinks = typeof auth.listSiteLinks === 'function' ? auth.listSiteLinks() : [];
-      console.log(`site user sites updated by=${actor.username} user=${updated.username} primary=${updated.site || '-'} extra=${(updated.extraSites || []).join(',') || '-'}`);
-      return {
-        body: {
-          ok: true,
-          user: {
-            ...brief(updated),
-            site: updated.site,
-            extraSites: updated.extraSites || [],
-            sites: updated.sites || [],
-          },
-          siteLinks,
-        },
-      };
+      return { body: { users: auth.listUsers().map(({ username, name, role, site, mustChangePassword, disabled }) => ({ username, name, role, site, mustChangePassword, disabled })) } };
     },
     'POST /api/auth/users': async req => {
       const actor = manager(req), body = await readJson(req);

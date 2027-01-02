@@ -100,7 +100,7 @@ test('sign-in: a wrong password and an unknown account get the same answer; the 
   assert.equal(wrong.setCookie, '');
   const ok = await call('/api/auth/login', { method: 'POST', body: { username: ' ANA ', password } });
   assert.equal(ok.status, 200);
-  assert.deepEqual(ok.json.user, { id: ok.json.user.id, username: 'ana', name: 'Ana', role: 'agent', site: 's1', extraSites: [], sites: ['s1'], mustChangePassword: true, disabled: false });
+  assert.deepEqual(ok.json.user, { id: ok.json.user.id, username: 'ana', name: 'Ana', role: 'agent', site: 's1', mustChangePassword: true, disabled: false });
   assert.equal(ok.cookies.length, 2);
   assert.match(ok.cookies[0], /^scrm_sid=[A-Za-z0-9_-]{43}; Path=\/; HttpOnly; SameSite=Lax; Max-Age=2592000$/);
   assert.equal(ok.cookies[1], 'scrm_site=s1; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000', 'the second cookie names the employee\'s sub-site');
@@ -424,8 +424,8 @@ test('accounts from the supervisor page: the list; a new supervisor with a tempo
   // the list: every account with its role, its sub-site and its state — and nothing of a password
   const list = await call('/api/auth/users', { cookie: ivo });
   assert.equal(list.status, 200);
-  assert.deepEqual(list.json.users.find(user => user.username === 'gus'), { username: 'gus', name: 'gus name', role: 'agent', site: 's1', extraSites: [], sites: ['s1'], mustChangePassword: false, disabled: false });
-  assert.deepEqual(list.json.users.find(user => user.username === 'joy'), { username: 'joy', name: 'joy name', role: 'admin', site: null, extraSites: [], sites: [], mustChangePassword: false, disabled: false });
+  assert.deepEqual(list.json.users.find(user => user.username === 'gus'), { username: 'gus', name: 'gus name', role: 'agent', site: 's1', mustChangePassword: false, disabled: false });
+  assert.deepEqual(list.json.users.find(user => user.username === 'joy'), { username: 'joy', name: 'joy name', role: 'admin', site: null, mustChangePassword: false, disabled: false });
   assert(!list.raw.includes('scrypt') && !/"(password|id|token)[a-z_]*":/i.test(list.raw), 'no password, no hash, no number of a row');
   assert.deepEqual((await call('/api/auth/users', { cookie: joy })).json, list.json, 'an administrator gets the same');
   assert.deepEqual([(await call('/api/auth/users', { cookie: gus })).json, (await call('/api/auth/users')).status], [{ error: 'forbidden' }, 401]);
@@ -536,7 +536,7 @@ test('employees from the supervisor page, where the platform makes sub-sites: th
     asked.length = 0;
     const made = await send('/api/auth/users', ivo, { username: ' Lena ', name: ' Lena L ', role: 'agent' });
     assert.deepEqual([made.status, made.json.user, made.json.password.length, asked], [200, { username: 'lena', name: 'Lena L', role: 'agent' }, 16, ['make lena']]);
-    assert.deepEqual(await account('lena'), { username: 'lena', name: 'Lena L', role: 'agent', site: 'lena', extraSites: [], sites: ['lena'], mustChangePassword: true, disabled: false });
+    assert.deepEqual(await account('lena'), { username: 'lena', name: 'Lena L', role: 'agent', site: 'lena', mustChangePassword: true, disabled: false });
     const lena = await call('/api/auth/login', { method: 'POST', base, body: { username: 'lena', password: made.json.password } });
     assert.deepEqual([lena.status, lena.cookies[1]], [200, 'scrm_site=lena; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000']);
     assert.deepEqual((await sites()).sites.find(entry => entry.site === 'lena'), { site: 'lena', employees: [{ username: 'lena', name: 'Lena L', disabled: false }], state: 'starting' });

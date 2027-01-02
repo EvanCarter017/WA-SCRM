@@ -1180,26 +1180,15 @@ function getAgentTodaySalesSummaryFromDir({ dir, user = null, tzOffsetMinutes = 
   try {
     db = new DatabaseSync(dbPath, { readOnly: true });
     const isSup = user.role === 'admin' || user.role === 'supervisor';
-    const rawSiteList = [];
-    const addSiteCand = (raw) => {
-      const clean = String(raw || '').trim().toLowerCase();
-      if (!clean) return;
-      if (!rawSiteList.includes(clean)) rawSiteList.push(clean);
-      const norm = normalizeMediaBuyer(clean).toLowerCase();
-      const canon = norm === 'mangguo' ? 'mango' : norm;
-      if (canon && !rawSiteList.includes(canon)) rawSiteList.push(canon);
-    };
-    addSiteCand(user.site);
-    addSiteCand(user.username);
-    if (Array.isArray(user.sites)) for (const s of user.sites) addSiteCand(s);
-    if (Array.isArray(user.extraSites)) for (const s of user.extraSites) addSiteCand(s);
-    if (Array.isArray(user.grantedSites)) for (const s of user.grantedSites) addSiteCand(s);
-    const agentCanonSet = new Set(rawSiteList);
+    const rawAgent = normalizeMediaBuyer(user.site || user.username || '').toLowerCase();
+    const agentCanon = rawAgent === 'mangguo' ? 'mango' : rawAgent;
 
     let boundSet = null;
     if (!isSup) {
       boundSet = new Set();
-      const candidates = rawSiteList;
+      const uname = String(user.username || '').trim().toLowerCase();
+      const usite = String(user.site || '').trim().toLowerCase();
+      const candidates = Array.from(new Set([uname, usite, agentCanon].filter(Boolean)));
       if (candidates.length) {
         const ph = candidates.map(() => '?').join(', ');
         for (const r of db.prepare(`SELECT store_id FROM crm_user_store_bindings WHERE lower(username) IN (${ph})`).all(...candidates)) {
@@ -1229,14 +1218,13 @@ function getAgentTodaySalesSummaryFromDir({ dir, user = null, tzOffsetMinutes = 
 
     const waClusterCache = new Map();
     const hasAgentWaTouchpoint = (cid) => {
-      if (!rawSiteList.length) return false;
+      if (!agentCanon) return false;
       if (waClusterCache.has(cid)) return waClusterCache.get(cid);
-      const ph = rawSiteList.map(() => '?').join(', ');
       const hit = db.prepare(`
         SELECT 1 FROM crm_wa_touchpoints
-        WHERE customer_id = ? AND lower(site_id) IN (${ph})
+        WHERE customer_id = ? AND lower(site_id) = ?
         LIMIT 1
-      `).get(cid, ...rawSiteList);
+      `).get(cid, agentCanon);
       const ok = Boolean(hit);
       waClusterCache.set(cid, ok);
       return ok;
@@ -1247,10 +1235,8 @@ function getAgentTodaySalesSummaryFromDir({ dir, user = null, tzOffsetMinutes = 
       if (!isSup) {
         const sid = String(o.store_id || '');
         const inBound = boundSet && boundSet.has(sid);
-        const ordBuyerRaw = normalizeMediaBuyer(o.media_buyer || '').toLowerCase();
-        const ordBuyer = ordBuyerRaw === 'mangguo' ? 'mango' : ordBuyerRaw;
         const isManualOwn = (sid === 'chat_sale' || String(o.oms_order_id || '').startsWith('manual_'))
-          && Boolean(ordBuyer) && agentCanonSet.has(ordBuyer);
+          && normalizeMediaBuyer(o.media_buyer || '').toLowerCase() === agentCanon;
         const inPublicWa = isPublicStandardStoreId(sid) && hasAgentWaTouchpoint(o.customer_id);
         if (!inBound && !isManualOwn && !inPublicWa) continue;
       }
@@ -1266,13 +1252,12 @@ function getAgentTodaySalesSummaryFromDir({ dir, user = null, tzOffsetMinutes = 
 
     const latestRow = visible[0];
     let latestName = '';
-    if (rawSiteList.length) {
-      const ph = rawSiteList.map(() => '?').join(', ');
+    if (agentCanon) {
       const aliasRow = db.prepare(`
         SELECT alias_name FROM crm_customer_agent_profiles
-        WHERE customer_id = ? AND lower(agent_site) IN (${ph}) AND trim(alias_name) != ''
+        WHERE customer_id = ? AND lower(agent_site) = ? AND trim(alias_name) != ''
         ORDER BY updated_at DESC LIMIT 1
-      `).get(latestRow.customer_id, ...rawSiteList);
+      `).get(latestRow.customer_id, agentCanon);
       const alias = String(aliasRow?.alias_name || '').trim();
       if (alias && !isPushPlaceholderName(alias, latestRow.customer_id)) latestName = alias;
     }

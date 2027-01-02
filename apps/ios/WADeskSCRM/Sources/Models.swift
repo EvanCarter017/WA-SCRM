@@ -95,46 +95,6 @@ public struct MobileUser: Codable, Sendable, Equatable {
     public let name: String
     public let role: String
     public let site: String?
-    public let extraSites: [String]
-    public let sites: [String]
-
-    enum CodingKeys: String, CodingKey { case id, username, name, role, site, extraSites, sites }
-
-    public init(id: Int, username: String, name: String, role: String, site: String?, extraSites: [String] = [], sites: [String]? = nil) {
-        self.id = id
-        self.username = username
-        self.name = name
-        self.role = role
-        self.site = site
-        self.extraSites = extraSites
-        if let sites {
-            self.sites = sites
-        } else {
-            var list: [String] = []
-            if let site, !site.isEmpty { list.append(site) }
-            for s in extraSites where !s.isEmpty && !list.contains(s) { list.append(s) }
-            self.sites = list
-        }
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decode(Int.self, forKey: .id)
-        username = try c.decode(String.self, forKey: .username)
-        name = try c.decode(String.self, forKey: .name)
-        role = try c.decode(String.self, forKey: .role)
-        site = try c.decodeIfPresent(String.self, forKey: .site)
-        extraSites = (try? c.decodeIfPresent([String].self, forKey: .extraSites)) ?? []
-        let decodedSites = (try? c.decodeIfPresent([String].self, forKey: .sites)) ?? []
-        if !decodedSites.isEmpty {
-            sites = decodedSites
-        } else {
-            var list: [String] = []
-            if let site, !site.isEmpty { list.append(site) }
-            for s in extraSites where !s.isEmpty && !list.contains(s) { list.append(s) }
-            sites = list
-        }
-    }
 }
 
 public struct MobileLoginResponse: Codable, Sendable, Equatable {
@@ -143,91 +103,7 @@ public struct MobileLoginResponse: Codable, Sendable, Equatable {
     public let expiresInSeconds: Int
     public let user: MobileUser
     public let site: String
-    public let sites: [String]
-    public let extraSites: [String]
     public let apnsConfigured: Bool
-
-    enum CodingKeys: String, CodingKey {
-        case token, tokenType, expiresInSeconds, user, site, sites, extraSites, apnsConfigured
-    }
-
-    public init(
-        token: String,
-        tokenType: String,
-        expiresInSeconds: Int,
-        user: MobileUser,
-        site: String,
-        sites: [String] = [],
-        extraSites: [String] = [],
-        apnsConfigured: Bool
-    ) {
-        self.token = token
-        self.tokenType = tokenType
-        self.expiresInSeconds = expiresInSeconds
-        self.user = user
-        self.site = site
-        self.sites = sites.isEmpty ? user.sites : sites
-        self.extraSites = extraSites.isEmpty ? user.extraSites : extraSites
-        self.apnsConfigured = apnsConfigured
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        token = try c.decode(String.self, forKey: .token)
-        tokenType = (try? c.decodeIfPresent(String.self, forKey: .tokenType)) ?? "Bearer"
-        expiresInSeconds = (try? c.decodeIfPresent(Int.self, forKey: .expiresInSeconds)) ?? 2592000
-        user = try c.decode(MobileUser.self, forKey: .user)
-        let decodedSite = (try? c.decodeIfPresent(String.self, forKey: .site)) ?? user.site ?? "master"
-        site = decodedSite
-        let rawExtra = (try? c.decodeIfPresent([String].self, forKey: .extraSites)) ?? user.extraSites
-        let rawSites = (try? c.decodeIfPresent([String].self, forKey: .sites)) ?? user.sites
-        extraSites = rawExtra
-        if !rawSites.isEmpty {
-            sites = rawSites
-        } else if !decodedSite.isEmpty && decodedSite != "master" {
-            sites = [decodedSite] + rawExtra.filter { $0 != decodedSite }
-        } else {
-            sites = rawExtra
-        }
-        apnsConfigured = (try? c.decodeIfPresent(Bool.self, forKey: .apnsConfigured)) ?? false
-    }
-
-    public var effectiveSites: [String] {
-        if !sites.isEmpty { return sites }
-        if !user.sites.isEmpty { return user.sites }
-        return (site.isEmpty || site == "master") ? [] : [site]
-    }
-}
-
-public struct MobileAuthMeResponse: Codable, Sendable, Equatable {
-    public let user: MobileUser
-    public let site: String
-    public let sites: [String]
-    public let extraSites: [String]
-    public let apnsConfigured: Bool
-
-    enum CodingKeys: String, CodingKey { case user, site, sites, extraSites, apnsConfigured }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        user = try c.decode(MobileUser.self, forKey: .user)
-        site = (try? c.decodeIfPresent(String.self, forKey: .site)) ?? user.site ?? "master"
-        extraSites = (try? c.decodeIfPresent([String].self, forKey: .extraSites)) ?? user.extraSites
-        let rawSites = (try? c.decodeIfPresent([String].self, forKey: .sites)) ?? user.sites
-        sites = rawSites.isEmpty && !site.isEmpty && site != "master" ? [site] : rawSites
-        apnsConfigured = (try? c.decodeIfPresent(Bool.self, forKey: .apnsConfigured)) ?? false
-    }
-}
-
-public struct MultiSiteHealthStatus: Codable, Sendable, Equatable, Identifiable {
-    public var id: String { site }
-    public let site: String
-    public let ok: Bool
-    public let error: String?
-    public let accountsCount: Int?
-    public let chatsCount: Int?
-    public let docVersion: Int?
-    public let lastEventSeq: Int?
 }
 
 // MARK: - Desktop-aligned Tags, Groups, Orders, Activities
@@ -441,34 +317,7 @@ public struct ArchivedChatRecord: Codable, Sendable, Identifiable, Hashable {
 // MARK: - Chat Summary & Messages
 
 public struct ChatSummary: Codable, Sendable, Identifiable, Hashable {
-    public static func makeCompositeKey(site: String, chatId: String) -> String {
-        let cleanSite = site.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return cleanSite.isEmpty ? chatId : "\(cleanSite)::\(chatId)"
-    }
-
-    public static func splitCompositeKey(_ key: String) -> (site: String, chatId: String) {
-        if let range = key.range(of: "::") {
-            return (String(key[..<range.lowerBound]), String(key[range.upperBound...]))
-        }
-        return ("", key)
-    }
-
-    public var compositeKey: String { Self.makeCompositeKey(site: site, chatId: chatId) }
-    public var id: String { compositeKey }
-    public var customerKey: String {
-        let cid = customerId.isEmpty ? chatId : customerId
-        return Self.makeCompositeKey(site: site, chatId: cid)
-    }
-    public var accountKey: String { WAAccountStatus.makeKey(site: site, account: account) }
-    public var resolvedAvatarPath: String {
-        guard !avatarUrl.isEmpty else { return "" }
-        if !site.isEmpty && avatarUrl.hasPrefix("/api/wa/") {
-            return "/site/\(site)\(avatarUrl)"
-        }
-        return avatarUrl
-    }
-
-    public let site: String
+    public var id: String { chatId }
     public let chatId: String
     public let customerId: String
     public let account: String
@@ -502,14 +351,13 @@ public struct ChatSummary: Codable, Sendable, Identifiable, Hashable {
     public let avatarUrl: String
 
     enum CodingKeys: String, CodingKey {
-        case site, chatId, customerId, account, name, phone, isGroup, unread, pinned, star, muted, archived, blocked
+        case chatId, customerId, account, name, phone, isGroup, unread, pinned, star, muted, archived, blocked
         case tags, groups, tier, status, engagement, closedReason, closedAt, reactivatedCount, recontactAckAt
         case source, campaign, language, aiPersona, createdAt
         case lastMessageText, lastMessageSide, lastMessageStatus, lastMessageAt, avatarUrl
     }
 
     public init(
-        site: String = "",
         chatId: String,
         customerId: String,
         account: String,
@@ -542,7 +390,6 @@ public struct ChatSummary: Codable, Sendable, Identifiable, Hashable {
         lastMessageAt: Int64,
         avatarUrl: String
     ) {
-        self.site = site.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         self.chatId = chatId
         self.customerId = customerId
         self.account = account
@@ -578,7 +425,6 @@ public struct ChatSummary: Codable, Sendable, Identifiable, Hashable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        site = ((try? c.decodeIfPresent(String.self, forKey: .site)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         chatId = try c.decode(String.self, forKey: .chatId)
         customerId = try c.decodeIfPresent(String.self, forKey: .customerId) ?? ""
         account = try c.decodeIfPresent(String.self, forKey: .account) ?? ""
@@ -612,21 +458,6 @@ public struct ChatSummary: Codable, Sendable, Identifiable, Hashable {
         avatarUrl = try c.decodeIfPresent(String.self, forKey: .avatarUrl) ?? ""
     }
 
-    public func withSite(_ overrideSite: String) -> ChatSummary {
-        let target = site.isEmpty ? overrideSite.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() : site
-        if target == site { return self }
-        return ChatSummary(
-            site: target, chatId: chatId, customerId: customerId, account: account, name: name, phone: phone,
-            isGroup: isGroup, unread: unread, pinned: pinned, star: star, muted: muted, archived: archived,
-            blocked: blocked, tags: tags, groups: groups, tier: tier, status: status, engagement: engagement,
-            closedReason: closedReason, closedAt: closedAt, reactivatedCount: reactivatedCount,
-            recontactAckAt: recontactAckAt, source: source, campaign: campaign, language: language,
-            aiPersona: aiPersona, createdAt: createdAt, lastMessageText: lastMessageText,
-            lastMessageSide: lastMessageSide, lastMessageStatus: lastMessageStatus,
-            lastMessageAt: lastMessageAt, avatarUrl: avatarUrl
-        )
-    }
-
     public var effectiveTargetLanguage: String? {
         let trimmed = language.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed == "none" { return nil }
@@ -636,18 +467,15 @@ public struct ChatSummary: Codable, Sendable, Identifiable, Hashable {
 
 public struct ChatListResponse: Codable, Sendable {
     public let site: String
-    public let sites: [String]?
     public let tab: String
     public let total: Int
     public let directUnreadCount: Int
     public let groupUnreadCount: Int
     public let docVersion: Int
     public let lastEventSeq: Int
-    public let cursorsBySite: [String: Int]?
     public let accounts: [WAAccountStatus]?
     public let tags: [CustomerTagDef]?
     public let chats: [ChatSummary]
-    public let siteStatuses: [MultiSiteHealthStatus]?
 }
 
 public struct ChatMediaInfo: Codable, Sendable, Hashable {
@@ -717,7 +545,6 @@ public struct ChatHandoffInfo: Codable, Sendable, Hashable {
 public struct ChatMessage: Codable, Sendable, Identifiable, Hashable {
     public let id: String
     public let waId: String
-    public var site: String
     public let chatId: String
     public let account: String
     public let legacyAccount: String
@@ -743,7 +570,7 @@ public struct ChatMessage: Codable, Sendable, Identifiable, Hashable {
     public var starred: Bool = false
 
     enum CodingKeys: String, CodingKey {
-        case id, waId, site, chatId, account, legacyAccount, mediaAccount, mediaChat, handoff
+        case id, waId, chatId, account, legacyAccount, mediaAccount, mediaChat, handoff
         case side, type, text, translation, translatedTo
         case senderName, senderPhone, quotedId, quotedText, status, hasMedia, media
         case timestampMs, at, reactions, edited, starred
@@ -754,12 +581,10 @@ public struct ChatMessage: Codable, Sendable, Identifiable, Hashable {
         text: String, translation: String, translatedTo: String, senderName: String, senderPhone: String,
         quotedId: String, quotedText: String, status: String, hasMedia: Bool, media: ChatMediaInfo?,
         timestampMs: Int64, at: String, reactions: [String] = [], edited: Bool = false, starred: Bool = false,
-        legacyAccount: String = "", mediaAccount: String = "", mediaChat: String = "", handoff: ChatHandoffInfo? = nil,
-        site: String = ""
+        legacyAccount: String = "", mediaAccount: String = "", mediaChat: String = "", handoff: ChatHandoffInfo? = nil
     ) {
         self.id = id
         self.waId = waId
-        self.site = site.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         self.chatId = chatId
         self.account = account
         self.legacyAccount = legacyAccount
@@ -789,7 +614,6 @@ public struct ChatMessage: Codable, Sendable, Identifiable, Hashable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
         waId = try c.decodeIfPresent(String.self, forKey: .waId) ?? ""
-        site = ((try? c.decodeIfPresent(String.self, forKey: .site)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         chatId = try c.decodeIfPresent(String.self, forKey: .chatId) ?? ""
         account = try c.decodeIfPresent(String.self, forKey: .account) ?? ""
         legacyAccount = try c.decodeIfPresent(String.self, forKey: .legacyAccount) ?? ""
@@ -813,19 +637,6 @@ public struct ChatMessage: Codable, Sendable, Identifiable, Hashable {
         reactions = try c.decodeIfPresent([String].self, forKey: .reactions) ?? []
         edited = try c.decodeIfPresent(Bool.self, forKey: .edited) ?? false
         starred = try c.decodeIfPresent(Bool.self, forKey: .starred) ?? false
-    }
-
-    public func withSite(_ overrideSite: String) -> ChatMessage {
-        let target = site.isEmpty ? overrideSite.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() : site
-        if target == site { return self }
-        var copy = self
-        copy.site = target
-        return copy
-    }
-
-    /// Disk & memory cache key prefix isolating cached WA media per owning sub-site.
-    public var mediaDiskKeyPrefix: String {
-        site.isEmpty ? "wa_media" : "wa_media_\(site)"
     }
 
     /// Account-handoff system divider inserted between old-account history and new-account messages.
@@ -1277,24 +1088,16 @@ public struct GroupInfoDetail: Codable, Sendable, Equatable {
 }
 
 public struct WAAccountStatus: Identifiable, Codable, Sendable, Equatable {
-    public static func makeKey(site: String, account: String) -> String {
-        let cleanSite = site.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return cleanSite.isEmpty ? account : "\(cleanSite)::\(account)"
-    }
-
-    public var accountKey: String { Self.makeKey(site: site, account: account) }
-    public var id: String { accountKey }
-    public let site: String
+    public var id: String { account }
     public let account: String
     public let state: String // "online" | "offline" | "scan" | "attention" | "failed"
     public let phone: String
     public let name: String
     public let restricted: Bool
 
-    enum CodingKeys: String, CodingKey { case site, account, id, state, phone, number, name, restricted }
+    enum CodingKeys: String, CodingKey { case account, id, state, phone, number, name, restricted }
 
-    public init(site: String = "", account: String, state: String, phone: String, name: String, restricted: Bool) {
-        self.site = site.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    public init(account: String, state: String, phone: String, name: String, restricted: Bool) {
         self.account = account
         self.state = state
         self.phone = phone
@@ -1304,7 +1107,6 @@ public struct WAAccountStatus: Identifiable, Codable, Sendable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        site = ((try? c.decodeIfPresent(String.self, forKey: .site)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let accVal = try c.decodeIfPresent(String.self, forKey: .account)
         let idVal = try c.decodeIfPresent(String.self, forKey: .id)
         let acc = accVal ?? idVal ?? ""
@@ -1320,18 +1122,11 @@ public struct WAAccountStatus: Identifiable, Codable, Sendable, Equatable {
 
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
-        if !site.isEmpty { try c.encode(site, forKey: .site) }
         try c.encode(account, forKey: .account)
         try c.encode(state, forKey: .state)
         try c.encode(phone, forKey: .phone)
         try c.encode(name, forKey: .name)
         try c.encode(restricted, forKey: .restricted)
-    }
-
-    public func withSite(_ overrideSite: String) -> WAAccountStatus {
-        let target = site.isEmpty ? overrideSite.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() : site
-        if target == site { return self }
-        return WAAccountStatus(site: target, account: account, state: state, phone: phone, name: name, restricted: restricted)
     }
 
     public var displayLabel: String {
@@ -1345,11 +1140,6 @@ public struct WAAccountStatus: Identifiable, Codable, Sendable, Equatable {
             return "\(cleanName) · \(tail)"
         }
         return cleanName
-    }
-
-    public func labelWithSite(showSite: Bool) -> String {
-        guard showSite && !site.isEmpty else { return displayLabel }
-        return "[\(site)] \(displayLabel)"
     }
 }
 
@@ -1571,52 +1361,16 @@ public struct InAppPushBanner: Identifiable, Sendable, Equatable {
 public struct StoredSession: Codable, Sendable, Equatable {
     public let token: String
     public let site: String
-    public var sites: [String]
     public let username: String
     public let displayName: String
     public let role: String
 
-    enum CodingKeys: String, CodingKey { case token, site, sites, username, displayName, role }
-
-    public init(token: String, site: String, sites: [String]? = nil, username: String, displayName: String, role: String = "agent") {
+    public init(token: String, site: String, username: String, displayName: String, role: String = "agent") {
         self.token = token
         self.site = site
-        if let sites, !sites.isEmpty {
-            self.sites = sites
-        } else if !site.isEmpty && site != "master" {
-            self.sites = [site]
-        } else {
-            self.sites = []
-        }
         self.username = username
         self.displayName = displayName
         self.role = role
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        token = try c.decode(String.self, forKey: .token)
-        site = try c.decode(String.self, forKey: .site)
-        username = try c.decode(String.self, forKey: .username)
-        displayName = try c.decode(String.self, forKey: .displayName)
-        role = (try? c.decodeIfPresent(String.self, forKey: .role)) ?? "agent"
-        let decodedSites = (try? c.decodeIfPresent([String].self, forKey: .sites)) ?? []
-        if !decodedSites.isEmpty {
-            sites = decodedSites
-        } else if !site.isEmpty && site != "master" {
-            sites = [site]
-        } else {
-            sites = []
-        }
-    }
-
-    public var effectiveSites: [String] {
-        if !sites.isEmpty { return sites }
-        return (site.isEmpty || site == "master") ? [] : [site]
-    }
-
-    public var isMultiSite: Bool {
-        effectiveSites.count > 1
     }
 
     public var canEditCoreGrade: Bool {
@@ -1625,7 +1379,7 @@ public struct StoredSession: Codable, Sendable, Equatable {
 }
 
 public enum PushDeepLink: Equatable, Sendable {
-    case chat(site: String, chatId: String)
+    case chat(String)
     case emailThread(String)
     case systemNotifications(notificationId: String)
     case appUpdate(installUrl: String)
@@ -1643,13 +1397,9 @@ public enum PushPayloadParser {
         return nil
     }
 
-    public static func extractSiteId(from userInfo: [AnyHashable: Any]) -> String {
-        (userInfo["site"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    }
-
     public static func parseDeepLink(from userInfo: [AnyHashable: Any]) -> PushDeepLink? {
         if let chatId = extractChatId(from: userInfo) {
-            return .chat(site: extractSiteId(from: userInfo), chatId: chatId)
+            return .chat(chatId)
         }
         let pushType = (userInfo["pushType"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if pushType == "app_update" {

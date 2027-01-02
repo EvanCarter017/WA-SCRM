@@ -890,7 +890,7 @@ final class MobileAPITests: XCTestCase {
             "site": "mango",
             "isGroup": false,
         ]
-        XCTAssertEqual(PushPayloadParser.parseDeepLink(from: waPayload), .chat(site: "mango", chatId: "17873156274@c.us"))
+        XCTAssertEqual(PushPayloadParser.parseDeepLink(from: waPayload), .chat("17873156274@c.us"))
         XCTAssertEqual(PushPayloadParser.extractChatId(from: waPayload), "17873156274@c.us")
 
         // 2. Email inbound CRM push -> routes straight to Email thread
@@ -1792,8 +1792,8 @@ final class MobileAPITests: XCTestCase {
         // 1. Cold-launch PushDeepLinkInbox buffers and delivers once without crashing
         let inbox = PushDeepLinkInbox()
         XCTAssertNil(inbox.consume())
-        inbox.enqueue(.chat(site: "mango", chatId: "43658392936660@lid"))
-        XCTAssertEqual(inbox.consume(), .chat(site: "mango", chatId: "43658392936660@lid"))
+        inbox.enqueue(.chat("43658392936660@lid"))
+        XCTAssertEqual(inbox.consume(), .chat("43658392936660@lid"))
         XCTAssertNil(inbox.consume())
 
         let state = AppState(
@@ -1869,88 +1869,5 @@ final class MobileAPITests: XCTestCase {
         state.handleDeepLinkURL(URL(string: "wadesk://notifications")!)
         XCTAssertEqual(state.selectedTab, 4)
         XCTAssertTrue(state.pendingOpenNotificationsCenter)
-    }
-
-    @MainActor
-    func testMultiSiteCompositeKeyIsolationAndFiltering() throws {
-        // 1. Same buyer phone/chatId on two different sub-sites stays strictly separated with composite keys
-        let buyerA = ChatSummary(
-            site: "mango",
-            chatId: "17875551234@c.us",
-            customerId: "c_1",
-            account: "wa1",
-            name: "Carlos (Site 1)",
-            phone: "+17875551234",
-            isGroup: false,
-            unread: 2,
-            pinned: false,
-            muted: false,
-            archived: false,
-            tags: ["tag_vip"],
-            tier: "S",
-            status: "converted",
-            lastMessageText: "Msg on mango",
-            lastMessageSide: "in",
-            lastMessageAt: 2000,
-            avatarUrl: "/api/wa/avatar?account=wa1&chat=17875551234%40c.us"
-        )
-        let buyerB = ChatSummary(
-            site: "mango-2",
-            chatId: "17875551234@c.us",
-            customerId: "c_1",
-            account: "wa1",
-            name: "Carlos (Site 2)",
-            phone: "+17875551234",
-            isGroup: false,
-            unread: 1,
-            pinned: false,
-            muted: false,
-            archived: false,
-            tags: [],
-            tier: "S",
-            status: "converted",
-            lastMessageText: "Msg on mango-2",
-            lastMessageSide: "in",
-            lastMessageAt: 3000,
-            avatarUrl: "/api/wa/avatar?account=wa1&chat=17875551234%40c.us"
-        )
-        XCTAssertNotEqual(buyerA.id, buyerB.id)
-        XCTAssertEqual(buyerA.compositeKey, "mango::17875551234@c.us")
-        XCTAssertEqual(buyerB.compositeKey, "mango-2::17875551234@c.us")
-        XCTAssertEqual(buyerA.resolvedAvatarPath, "/site/mango/api/wa/avatar?account=wa1&chat=17875551234%40c.us")
-        XCTAssertEqual(buyerB.resolvedAvatarPath, "/site/mango-2/api/wa/avatar?account=wa1&chat=17875551234%40c.us")
-
-        // 2. MockWorkspaceStore preserves both chats, isolates notes/tasks/messages per site, and filters by site/account
-        let store = MockWorkspaceStore()
-        let acc1 = WAAccountStatus(site: "mango", account: "wa1", state: "online", phone: "+13032461035", name: "Line 1", restricted: false)
-        let acc2 = WAAccountStatus(site: "mango-2", account: "wa1", state: "online", phone: "+13142247402", name: "Line 2", restricted: false)
-        XCTAssertNotEqual(acc1.id, acc2.id)
-        store.hydrateOnlineAccounts([acc1, acc2])
-        store.hydrateOnlineChats(direct: [buyerB, buyerA], groups: [])
-        XCTAssertEqual(store.listDirect().count, 2)
-        XCTAssertEqual(store.listDirect(accountFilter: "site:mango").map(\.compositeKey), ["mango::17875551234@c.us"])
-        XCTAssertEqual(store.listDirect(accountFilter: "mango-2::wa1").map(\.compositeKey), ["mango-2::17875551234@c.us"])
-
-        store.updateChatProfile(chatId: buyerA.compositeKey, notes: "Note site 1")
-        store.updateChatProfile(chatId: buyerB.compositeKey, notes: "Note site 2")
-        XCTAssertEqual(store.customerProfile(for: buyerA.compositeKey)?.notes, "Note site 1")
-        XCTAssertEqual(store.customerProfile(for: buyerB.compositeKey)?.notes, "Note site 2")
-
-        // 3. Push payload parses exact (site, chatId) deep link
-        let pushPayload: [AnyHashable: Any] = [
-            "site": "mango-2",
-            "chatId": "17875551234@c.us",
-        ]
-        XCTAssertEqual(PushPayloadParser.parseDeepLink(from: pushPayload), .chat(site: "mango-2", chatId: "17875551234@c.us"))
-
-        // 4. StoredSession backward compatibility & multi-site decoding
-        let oldSessionJSON = #"{"token":"t1","site":"mango","username":"mango","displayName":"芒果","role":"agent"}"#
-        let decodedOld = try JSONDecoder().decode(StoredSession.self, from: Data(oldSessionJSON.utf8))
-        XCTAssertEqual(decodedOld.effectiveSites, ["mango"])
-        XCTAssertFalse(decodedOld.isMultiSite)
-
-        let multiSession = StoredSession(token: "t2", site: "mango", sites: ["mango", "mango-2", "mango-3"], username: "mango", displayName: "芒果")
-        XCTAssertTrue(multiSession.isMultiSite)
-        XCTAssertEqual(multiSession.effectiveSites.count, 3)
     }
 }

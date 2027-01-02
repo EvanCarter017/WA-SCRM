@@ -183,8 +183,8 @@ struct ChatMediaPhotoCard: View {
             loadFailed = true
             return
         }
-        let thumbKey = "\(message.mediaDiskKeyPrefix)_\(mediaAcc)_\(mediaChat)_\(waMsgId)@720"
-        let diskKey = "\(message.mediaDiskKeyPrefix)_\(mediaAcc)_\(mediaChat)_\(waMsgId)"
+        let thumbKey = "wa_media_\(mediaAcc)_\(mediaChat)_\(waMsgId)@720"
+        let diskKey = "wa_media_\(mediaAcc)_\(mediaChat)_\(waMsgId)"
 
         // 1. Instant memory hit
         if let mem = LocalMediaResolver.cachedImage(forKey: thumbKey) {
@@ -206,7 +206,7 @@ struct ChatMediaPhotoCard: View {
                 fallbackFileName: message.media?.filename ?? "",
                 fallbackMime: message.media?.mime ?? ""
             ) {
-                try await api.fetchChatMediaWithMeta(account: mediaAcc, chatId: mediaChat, messageId: waMsgId, site: message.site)
+                try await api.fetchChatMediaWithMeta(account: mediaAcc, chatId: mediaChat, messageId: waMsgId)
             }
             let decoded: (UIImage?, CGSize?) = await Task.detached(priority: .userInitiated) {
                 let sz = MediaPreviewHelper.imagePixelSize(at: cached.fileURL)
@@ -378,7 +378,7 @@ struct ChatMediaVideoCard: View {
         let waId = message.waId.isEmpty ? message.id : message.waId
         let mediaAcc = message.effectiveMediaAccount
         let mediaChat = message.effectiveMediaChatId
-        let diskKey = "\(message.mediaDiskKeyPrefix)_\(mediaAcc)_\(mediaChat)_\(waId)"
+        let diskKey = "wa_media_\(mediaAcc)_\(mediaChat)_\(waId)"
         let posterKey = "\(diskKey)_poster@720"
         let api = appState.api
         do {
@@ -387,7 +387,7 @@ struct ChatMediaVideoCard: View {
                 fallbackFileName: message.media?.filename ?? "video.mp4",
                 fallbackMime: message.media?.mime ?? "video/mp4"
             ) {
-                try await api.fetchChatMediaWithMeta(account: mediaAcc, chatId: mediaChat, messageId: waId, site: message.site)
+                try await api.fetchChatMediaWithMeta(account: mediaAcc, chatId: mediaChat, messageId: waId)
             }
             cachedFile = cached
             let extracted = await MediaPreviewHelper.extractVideoPosterAndDuration(at: cached.fileURL)
@@ -559,7 +559,7 @@ struct ChatMediaDocumentCard: View {
         let waId = message.waId.isEmpty ? message.id : message.waId
         let mediaAcc = message.effectiveMediaAccount
         let mediaChat = message.effectiveMediaChatId
-        let diskKey = "\(message.mediaDiskKeyPrefix)_\(mediaAcc)_\(mediaChat)_\(waId)"
+        let diskKey = "wa_media_\(mediaAcc)_\(mediaChat)_\(waId)"
         let api = appState.api
         do {
             let cached = try await MediaDiskCache.shared.fetchOrCache(
@@ -567,7 +567,7 @@ struct ChatMediaDocumentCard: View {
                 fallbackFileName: displayFilename,
                 fallbackMime: message.media?.mime ?? ""
             ) {
-                try await api.fetchChatMediaWithMeta(account: mediaAcc, chatId: mediaChat, messageId: waId, site: message.site)
+                try await api.fetchChatMediaWithMeta(account: mediaAcc, chatId: mediaChat, messageId: waId)
             }
             cachedFile = cached
             if cached.fileURL.pathExtension.lowercased() == "pdf" {

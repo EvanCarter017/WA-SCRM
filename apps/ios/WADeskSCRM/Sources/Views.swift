@@ -1377,7 +1377,7 @@ struct CustomersDirectoryView: View {
 
             if let chat = linkedChat {
                 Button {
-                    appState.openChatFromPush(chat.chatId, site: chat.site)
+                    appState.openChatFromPush(chat.chatId)
                 } label: {
                     Image(systemName: "message.fill")
                         .font(.subheadline)

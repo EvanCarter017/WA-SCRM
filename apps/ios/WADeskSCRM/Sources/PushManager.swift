@@ -71,11 +71,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                         object: nil,
                         userInfo: ["installUrl": installUrl, "openInstaller": false]
                     )
-                case let .chat(site, chatId):
+                case let .chat(chatId):
                     NotificationCenter.default.post(
                         name: .waDeskDidReceiveForegroundChatPush,
                         object: nil,
-                        userInfo: ["site": site, "chatId": chatId]
+                        userInfo: ["chatId": chatId]
                     )
                 }
             }
@@ -102,12 +102,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
             if let link {
                 PushDeepLinkInbox.shared.enqueue(link)
                 switch link {
-                case let .chat(site, chatId):
-                    NotificationCenter.default.post(
-                        name: .waDeskDidOpenChatFromPush,
-                        object: nil,
-                        userInfo: ["site": site, "chatId": chatId]
-                    )
+                case let .chat(chatId):
+                    NotificationCenter.default.post(name: .waDeskDidOpenChatFromPush, object: nil, userInfo: ["chatId": chatId])
                 case let .emailThread(threadId):
                     NotificationCenter.default.post(name: .waDeskDidOpenEmailFromPush, object: nil, userInfo: ["threadId": threadId])
                 case let .systemNotifications(notificationId):
