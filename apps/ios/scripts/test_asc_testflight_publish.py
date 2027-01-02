@@ -47,7 +47,10 @@ class FakeAscClient:
         if path.startswith("/v1/builds/bld_30/betaBuildLocalizations"):
             return {"data": self.localizations}
         if path.startswith("/v1/builds/bld_30/betaGroups"):
-            return {"data": [{"id": gid} for gid in sorted(self.attached_group_ids)]}
+            raise AssertionError("ASC forbids GET /v1/builds/{id}/betaGroups (HTTP 403 GET_RELATED)")
+        if path.startswith("/v1/betaGroups/grp_scrm/builds"):
+            data = [{"id": "bld_30", "attributes": {"version": "30"}}] if "grp_scrm" in self.attached_group_ids else []
+            return {"data": data}
         if path.startswith("/v1/builds/bld_30/buildBetaDetail"):
             return {
                 "data": {

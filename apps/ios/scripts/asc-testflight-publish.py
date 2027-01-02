@@ -345,14 +345,18 @@ def ensure_external_distribution(
                 if exc.status != 409:
                     print(f"WARN: Failed setting autoNotifyEnabled (HTTP {exc.status}): {exc.body[:200]}", flush=True)
 
-    current_groups = asc.get(f"/v1/builds/{urllib.parse.quote(build_id)}/betaGroups?limit=100").get("data", [])
-    attached_ids = {str(g.get("id", "")) for g in current_groups}
     attached_now: list[str] = []
 
     for grp in target_groups:
         gid = str(grp.get("id", ""))
         gname = str(grp.get("attributes", {}).get("name", gid))
-        if gid in attached_ids:
+        # ASC forbids GET /v1/builds/{id}/betaGroups (HTTP 403 GET_RELATED not allowed);
+        # check membership from the betaGroup side via GET /v1/betaGroups/{gid}/builds instead.
+        grp_builds = asc.get(
+            f"/v1/betaGroups/{urllib.parse.quote(gid)}/builds?fields[builds]=version&limit=200"
+        ).get("data", [])
+        already_attached = any(str(b.get("id", "")) == build_id for b in grp_builds)
+        if already_attached:
             print(f"Build {build_num} already attached to external group '{gname}' ({gid})", flush=True)
             continue
         if dry_run:
