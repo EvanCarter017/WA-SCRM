@@ -7,21 +7,35 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Release mode: testflight (upload to ASC) or ad-hoc (export IPA artifact)'
+        description: 'Release mode: testflight (upload + external TestFlight), ad-hoc (export IPA), or sync-external (sync external groups & manifest without rebuild)'
         required: true
         default: 'testflight'
         type: choice
         options:
           - testflight
           - ad-hoc
+          - sync-external
       marketing_version:
         description: 'Marketing version (e.g. 0.1.0)'
         required: false
         default: '0.1.0'
       release_notes:
-        description: 'Optional Chinese release notes shown in update dialog'
+        description: 'Optional Chinese release notes shown in TestFlight What to Test & update dialog'
         required: false
         default: ''
+      external_beta_groups:
+        description: 'Comma-separated external TestFlight group names (empty = all external groups, e.g. SCRM)'
+        required: false
+        default: ''
+      target_build_number:
+        description: 'Optional build number for sync-external mode (empty = latest VALID build)'
+        required: false
+        default: ''
+      dry_run:
+        description: 'Read-only check in sync-external mode (no ASC mutations, no manifest publish)'
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: ios-release-${{ github.ref }}
@@ -61,10 +75,13 @@ jobs:
           IOS_MARKETING_VERSION: ${{ steps.meta.outputs.version }}
           IOS_BUILD_NUMBER: ${{ github.run_number }}
           IOS_RELEASE_NOTES: ${{ inputs.release_notes || '' }}
+          IOS_EXTERNAL_BETA_GROUPS: ${{ inputs.external_beta_groups || vars.IOS_EXTERNAL_BETA_GROUPS || '' }}
+          IOS_TARGET_BUILD_NUMBER: ${{ inputs.target_build_number || '' }}
+          IOS_DRY_RUN: ${{ inputs.dry_run || false }}
           SCRM_MOBILE_PUBLISH_SECRET: ${{ secrets.SCRM_MOBILE_PUBLISH_SECRET }}
           SCRM_MOBILE_PUBLISH_URL: ${{ vars.SCRM_MOBILE_PUBLISH_URL || 'https://scrm.lunhuiyan.com/api/mobile/version/publish' }}
         run: |
-          chmod +x apps/ios/scripts/build-ci.sh
+          chmod +x apps/ios/scripts/build-ci.sh apps/ios/scripts/asc-testflight-publish.py
           bash apps/ios/scripts/build-ci.sh "${{ steps.meta.outputs.mode }}"
 
       - name: Upload Ad Hoc IPA artifact
